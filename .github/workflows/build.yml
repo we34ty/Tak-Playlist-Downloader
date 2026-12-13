@@ -1,0 +1,59 @@
+name: Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pyinstaller pystray pillow
+          python -m PyInstaller --noconfirm --clean Tak-Playlist-Downloader.spec
+          Copy-Item Download-Playlist.ps1, Retry-Failed.ps1, Check-Archive.ps1, Tak-Common.ps1 dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tak-Playlist-Downloader-Windows
+          path: dist/
+
+  linux:
+    # Built on an older Ubuntu so the binary also runs on older distros (glibc compatibility)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-venv binutils
+          bash build.sh
+          tar -C dist -czf Tak-Playlist-Downloader-Linux.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tak-Playlist-Downloader-Linux
+          path: Tak-Playlist-Downloader-Linux.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Package
+        run: |
+          (cd Tak-Playlist-Downloader-Windows && zip -r ../Tak-Playlist-Downloader-Windows.zip .)
+          mv Tak-Playlist-Downloader-Linux/Tak-Playlist-Downloader-Linux.tar.gz .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Tak-Playlist-Downloader-Windows.zip
+            Tak-Playlist-Downloader-Linux.tar.gz

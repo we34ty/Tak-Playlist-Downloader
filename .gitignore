@@ -5,3 +5,5 @@ dist/
 build/
 gui_settings.json
 yt-dlp.exe
+ffprobe.exe
+.vscode/

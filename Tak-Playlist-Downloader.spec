@@ -1,14 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+import sys
 from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ['schedule', 'pystray', 'PIL', 'PIL.Image', 'PIL.ImageDraw', 'tkinter', 'threading', 'subprocess', 'json', 'datetime', 'pathlib', 'uuid', 'queue', 'atexit', 'getpass']
-tmp_ret = collect_all('schedule')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('pystray')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+hiddenimports = []
 
+# pystray / Pillow provide the optional system tray (Windows and Linux)
+try:
+    import pystray  # noqa: F401
+    tmp_ret = collect_all('pystray')
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+    hiddenimports += ['PIL.Image', 'PIL.ImageDraw']
+    if sys.platform.startswith('linux'):
+        hiddenimports += ['pystray._xorg', 'pystray._appindicator', 'Xlib']
+except ImportError:
+    print('pystray not installed - building without system tray support')
 
 a = Analysis(
     ['Tak-Playlist-Downloader.py'],

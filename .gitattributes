@@ -1,0 +1,7 @@
+# Shell scripts must keep LF line endings or bash fails with "$'\r': command not found"
+*.sh text eol=lf
+# PowerShell scripts are fine with CRLF
+*.ps1 text eol=crlf
+# Built binaries
+Tak-Playlist-Downloader binary
+*.exe binary

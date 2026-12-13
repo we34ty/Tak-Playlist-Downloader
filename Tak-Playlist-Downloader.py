@@ -1,50 +1,104 @@
 #!/usr/bin/env python3
 """
-YouTube Playlist Downloader GUI
-Cross-platform GUI for Download-Playlist, Retry-Failed, and Move-Recovered scripts
+Tak Playlist Downloader - GUI
+Cross-platform front end for the Download-Playlist and Retry-Failed scripts.
 """
 
 import os
 import sys
-import subprocess
-import threading
-import platform
 import json
 import re
+import signal
+import platform
+import subprocess
+import threading
+import uuid
+import queue
+import atexit
+import webbrowser
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from pathlib import Path
 from datetime import datetime, time, timedelta
 import time as time_module
-import uuid
-from queue import Queue
-import atexit
-import urllib.request
-import urllib.error
 
-# Try to import pystray for system tray support
+IS_WINDOWS = platform.system() == "Windows"
+
+# Sharp text on scaled (125%/150%) Windows displays. Must run before Tk is created.
+if IS_WINDOWS:
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 PYSTRAY_AVAILABLE = False
+PYSTRAY_ERROR = ""
 try:
     import pystray
     from PIL import Image, ImageDraw
     PYSTRAY_AVAILABLE = True
-except ImportError:
-    print("Note: pystray not installed. System tray not available.")
-    print("Install with: pip install pystray pillow")
+except Exception as _e:  # ImportError, or no usable backend (e.g. no display / AppIndicator on Linux)
+    PYSTRAY_ERROR = str(_e)
 
-# Function to strip ANSI color codes
+FORMATS = ["mp3", "m4a", "aac", "opus", "flac", "wav", "mp4", "webm", "mkv", "avi", "mov"]
+QUALITIES = ["low", "mid", "high"]
+BROWSERS = ["auto", "none", "firefox", "chrome", "chromium", "edge", "brave", "opera", "vivaldi"]
+BROWSERS += ["dia"] if IS_WINDOWS else ["safari"]
+SCHEDULE_TYPES = ["minutes", "hours", "days", "weeks", "months"]
+PROGRESS_RE = re.compile(r"\[\s*(\d+)\s*/\s*(\d+)\s*\]")
+TOOL_RE = re.compile(r"^\[DOWNLOAD\]\s+(.+?):\s+(?:(\d+)%|([\d.]+) MB)")
+STAGE_RE = re.compile(r"^(?:\[SETUP\]\s*)?(Fetching playlist|Checking for yt-dlp updates|Extracting ffmpeg|Installing missing packages)")
+ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
+
+
 def strip_ansi_codes(text):
-    """Remove ANSI escape sequences (color codes) from text"""
-    ansi_escape = re.compile(r'\x1B\[[0-?]*[ -/]*[@-~]')
-    return ansi_escape.sub('', text)
+    return ANSI_RE.sub("", text)
+
+
+def norm_dir(path):
+    try:
+        return os.path.normcase(os.path.abspath(path))
+    except Exception:
+        return path
+
+
+def kill_process_tree(proc):
+    """Stop a script together with the yt-dlp / ffmpeg processes it started."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def safe_int(value, default):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 class ScheduledTask:
-    """Class representing a scheduled download task"""
-    def __init__(self, task_id, name, playlist_url, output_dir, schedule_type, interval,
-                 enable_time_window, start_hour, start_minute, end_hour, end_minute,
-                 enable_specific_time, specific_hour, specific_minute,
-                 format_type, quality, enable_archive, enabled=True):
+    """A scheduled download task"""
+
+    def __init__(self, task_id, name, playlist_url, output_dir, schedule_type="days", interval=1,
+                 enable_time_window=False, start_hour="14", start_minute="00", end_hour="18", end_minute="00",
+                 enable_specific_time=False, specific_hour="05", specific_minute="00",
+                 format_type="mp3", quality="mid", enable_archive=False, enabled=True, sleep=11):
         self.id = task_id
         self.name = name
         self.playlist_url = playlist_url
@@ -63,2312 +117,1678 @@ class ScheduledTask:
         self.quality = quality
         self.enable_archive = enable_archive
         self.enabled = enabled
+        self.sleep = sleep
         self.running = False
-        self.last_run = None
-        self.next_run = None
         self.process = None
-
-        # Tracking fields
+        self.last_run = None
         self.last_completion_time = None
         self.last_start_time = None
         self.remaining_downloads = None
         self.interrupted = False
 
     def to_dict(self):
-        """Convert to dictionary for JSON serialization"""
         return {
-            "id": self.id,
-            "name": self.name,
-            "playlist_url": self.playlist_url,
-            "output_dir": self.output_dir,
-            "schedule_type": self.schedule_type,
-            "interval": self.interval,
-            "enable_time_window": self.enable_time_window,
-            "start_hour": self.start_hour,
-            "start_minute": self.start_minute,
-            "end_hour": self.end_hour,
-            "end_minute": self.end_minute,
-            "enable_specific_time": self.enable_specific_time,
-            "specific_hour": self.specific_hour,
-            "specific_minute": self.specific_minute,
-            "format": self.format,
-            "quality": self.quality,
-            "enable_archive": self.enable_archive,
-            "enabled": self.enabled,
-            "last_completion_time": self.last_completion_time,
-            "last_start_time": self.last_start_time,
-            "remaining_downloads": self.remaining_downloads,
-            "interrupted": self.interrupted
+            "id": self.id, "name": self.name, "playlist_url": self.playlist_url, "output_dir": self.output_dir,
+            "schedule_type": self.schedule_type, "interval": self.interval,
+            "enable_time_window": self.enable_time_window, "start_hour": self.start_hour,
+            "start_minute": self.start_minute, "end_hour": self.end_hour, "end_minute": self.end_minute,
+            "enable_specific_time": self.enable_specific_time, "specific_hour": self.specific_hour,
+            "specific_minute": self.specific_minute, "format": self.format, "quality": self.quality,
+            "enable_archive": self.enable_archive, "enabled": self.enabled, "sleep": self.sleep,
+            "last_run": self.last_run, "last_completion_time": self.last_completion_time,
+            "last_start_time": self.last_start_time, "remaining_downloads": self.remaining_downloads,
+            "interrupted": self.interrupted,
         }
 
     @classmethod
-    def from_dict(cls, data):
-        """Create from dictionary"""
+    def from_dict(cls, d):
         task = cls(
-            task_id=data["id"],
-            name=data["name"],
-            playlist_url=data["playlist_url"],
-            output_dir=data["output_dir"],
-            schedule_type=data["schedule_type"],
-            interval=data["interval"],
-            enable_time_window=data["enable_time_window"],
-            start_hour=data["start_hour"],
-            start_minute=data["start_minute"],
-            end_hour=data["end_hour"],
-            end_minute=data["end_minute"],
-            enable_specific_time=data["enable_specific_time"],
-            specific_hour=data["specific_hour"],
-            specific_minute=data["specific_minute"],
-            format_type=data["format"],
-            quality=data["quality"],
-            enable_archive=data["enable_archive"],
-            enabled=data["enabled"]
+            task_id=d["id"], name=d.get("name", "Task"), playlist_url=d.get("playlist_url", ""),
+            output_dir=d.get("output_dir", ""), schedule_type=d.get("schedule_type", "days"),
+            interval=safe_int(d.get("interval"), 1), enable_time_window=d.get("enable_time_window", False),
+            start_hour=d.get("start_hour", "14"), start_minute=d.get("start_minute", "00"),
+            end_hour=d.get("end_hour", "18"), end_minute=d.get("end_minute", "00"),
+            enable_specific_time=d.get("enable_specific_time", False),
+            specific_hour=d.get("specific_hour", "05"), specific_minute=d.get("specific_minute", "00"),
+            format_type=d.get("format", "mp3"), quality=d.get("quality", "mid"),
+            enable_archive=d.get("enable_archive", False), enabled=d.get("enabled", True),
+            sleep=safe_int(d.get("sleep"), 11),
         )
-        task.last_completion_time = data.get("last_completion_time")
-        task.last_start_time = data.get("last_start_time")
-        task.remaining_downloads = data.get("remaining_downloads")
-        task.interrupted = data.get("interrupted", False)
+        task.last_run = d.get("last_run")
+        task.last_completion_time = d.get("last_completion_time")
+        task.last_start_time = d.get("last_start_time")
+        task.remaining_downloads = d.get("remaining_downloads")
+        task.interrupted = d.get("interrupted", False)
         return task
 
-    def get_next_interval_run_time(self):
-        """Calculate when the next run should occur based on interval and last completion"""
-        reference_time = self.last_completion_time
-        if reference_time is None:
-            reference_time = self.last_run
+    def interval_delta(self):
+        n = max(1, safe_int(self.interval, 1))
+        return {
+            "minutes": timedelta(minutes=n), "hours": timedelta(hours=n), "days": timedelta(days=n),
+            "weeks": timedelta(weeks=n), "months": timedelta(days=30 * n),
+        }.get(self.schedule_type, timedelta(days=n))
 
-        if reference_time is None:
-            return datetime.now()
-
+    def _last_completion(self):
         try:
-            last_run_time = datetime.fromisoformat(reference_time)
+            return datetime.fromisoformat(self.last_completion_time) if self.last_completion_time else None
+        except ValueError:
+            return None
 
-            if self.schedule_type == "minutes":
-                next_run = last_run_time + timedelta(minutes=self.interval)
-            elif self.schedule_type == "hours":
-                next_run = last_run_time + timedelta(hours=self.interval)
-            elif self.schedule_type == "days":
-                next_run = last_run_time + timedelta(days=self.interval)
-            elif self.schedule_type == "weeks":
-                next_run = last_run_time + timedelta(weeks=self.interval)
-            elif self.schedule_type == "months":
-                next_run = last_run_time + timedelta(days=self.interval * 30)
-            else:
-                return datetime.now()
+    def next_window_start(self, now):
+        start = now.replace(hour=int(self.start_hour), minute=int(self.start_minute), second=0, microsecond=0)
+        return start if start > now else start + timedelta(days=1)
 
-            if next_run <= datetime.now():
-                return datetime.now()
+    def is_within_time_window(self, now=None):
+        if not self.enable_time_window:
+            return True
+        now = now or datetime.now()
+        current = now.time()
+        start = time(int(self.start_hour), int(self.start_minute))
+        end = time(int(self.end_hour), int(self.end_minute))
+        if start <= end:
+            return start <= current <= end
+        return current >= start or current <= end
 
-            return next_run
-        except Exception:
-            return datetime.now()
+    def next_run_time(self, now=None):
+        """When the task should run next, honouring interval, specific time and time window."""
+        now = now or datetime.now()
+        last = self._last_completion()
+        if self.enable_specific_time:
+            base = now
+            if last and self.schedule_type in ("days", "weeks", "months"):
+                # e.g. "every 2 days at 05:00": not before last run + interval (12h slack for drift)
+                base = max(now, last + self.interval_delta() - timedelta(hours=12))
+            target = base.replace(hour=int(self.specific_hour), minute=int(self.specific_minute),
+                                  second=0, microsecond=0)
+            if target <= base:
+                target += timedelta(days=1)
+            return target
+        candidate = now if last is None else max(now, last + self.interval_delta())
+        if self.enable_time_window and not self.is_within_time_window(candidate):
+            candidate = self.next_window_start(candidate)
+        return candidate
 
 
 class YouTubeDownloaderGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Tak Playlist Downloader")
-        self.root.geometry("1100x800")
-        self.root.minsize(900, 700)
-        self.root.resizable(True, True)
+        self._set_initial_geometry()
 
-        # Check for --minimized argument
-        start_minimized = '--minimized' in sys.argv
+        start_minimized = "--minimized" in sys.argv
 
-        # System tray variables
+        # Thread -> UI marshalling: worker threads never touch widgets directly
+        self.ui_queue = queue.Queue()
+
         self.tray_icon = None
+        self.tray_running = False
         self.minimized_to_tray = False
-        self.tray_thread = None
 
-        # Scheduler variables
         self.scheduler_running = False
-        self.scheduler_thread = None
+        self.scheduler_lock = threading.RLock()
+        self.tasks_file_lock = threading.Lock()
         self.tasks = {}
-        self.task_queue = Queue()
-        self.current_process = None
         self.scheduled_timers = []
-        self.scheduler_lock = threading.Lock()
         self.display_to_task_id = {}
-        self.task_colors = {}  # Store colors for listbox items
+        self.task_colors = {}
+        self._last_task_save = 0.0
 
-        # Dark mode variable
-        self.dark_mode = tk.BooleanVar(value=False)
-
-        # Wayback tab runtime state
+        self.processes = {}        # "download"/"retry" -> Popen
+        self.busy_dirs = {}        # normalized output dir -> description
+        self.busy_lock = threading.Lock()
         self.wayback_running = False
+        self.wayback_generation = 0
+        self._settings_after_id = None
+        self._loading = True
 
-        # Detect OS and set script extension
-        self.os_type = platform.system()
-        if self.os_type == "Windows":
-            self.script_ext = ".ps1"
-            self.tray_enabled = True
-        else:
-            self.script_ext = ".sh"
-            self.tray_enabled = False
-            print("System tray disabled on Linux for better compatibility")
+        self.dark_mode = tk.BooleanVar(value=False)
+        self.browser_var = tk.StringVar(value="auto")
+        # Tray on by default on Windows; opt-in on Linux (needs a desktop with a system tray)
+        self.tray_var = tk.BooleanVar(value=IS_WINDOWS and PYSTRAY_AVAILABLE)
 
-        # Override PYSTRAY_AVAILABLE based on OS
-        global PYSTRAY_AVAILABLE
-        if not self.tray_enabled:
-            PYSTRAY_AVAILABLE = False
-
-        # Get the correct directory for saving settings
+        self.script_ext = ".ps1" if IS_WINDOWS else ".sh"
         self.config_dir = self.get_config_dir()
-
-        # Settings file path
         self.settings_file = self.config_dir / "tak_downloader_settings.json"
         self.tasks_file = self.config_dir / "tak_downloader_tasks.json"
-
-        # Script directory
-        if getattr(sys, 'frozen', False):
+        if getattr(sys, "frozen", False):
             self.script_dir = Path(os.path.dirname(sys.executable))
         else:
-            self.script_dir = Path(__file__).parent
-
+            self.script_dir = Path(__file__).resolve().parent
         self.current_browse_dir = str(Path.cwd())
         self.tak_data_dir = ".TakData"
 
-        # Set up the UI
         self.setup_ui()
-
-        # Apply initial styles
         self.setup_styles()
-
-        # Load saved settings
         self.load_settings()
         self.load_tasks()
+        self._loading = False
 
-        # Bind window events
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-
-        # Set up system tray (Windows only)
-        if PYSTRAY_AVAILABLE and self.tray_enabled:
+        self.root.after(50, self._drain_ui_queue)
+        if self.tray_enabled:
             self.root.after(100, self.setup_tray)
-
-        # Start background task processor
-        self.start_task_processor()
-
-        # Start scheduler if there are enabled tasks
         self.check_and_start_scheduler()
-
-        # Register cleanup on exit
         atexit.register(self.cleanup)
+        if start_minimized:
+            self.root.after(300, self.minimize_to_tray)
 
-        # If start_minimized, minimize to tray
-        if start_minimized and self.tray_enabled:
-            self.root.after(100, self.minimize_to_tray)
+    # ---------- infrastructure ----------
+    def _set_initial_geometry(self):
+        scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w = min(int(1100 * scale), sw - 40)
+        h = min(int(800 * scale), sh - 80)
+        self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.root.minsize(min(int(820 * scale), w), min(int(560 * scale), h))
+
+    def ui(self, func, *args):
+        """Run func(*args) on the Tk main thread."""
+        self.ui_queue.put((func, args))
+
+    def _drain_ui_queue(self):
+        try:
+            for _ in range(500):
+                func, args = self.ui_queue.get_nowait()
+                try:
+                    func(*args)
+                except tk.TclError:
+                    pass
+        except queue.Empty:
+            pass
+        self.root.after(50, self._drain_ui_queue)
 
     def get_config_dir(self):
-        """Get the user's config directory for storing settings"""
-        if self.os_type == "Windows":
-            base_dir = Path(os.environ.get('APPDATA', Path.home() / 'AppData/Roaming'))
+        if IS_WINDOWS:
+            base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
         else:
-            base_dir = Path.home() / '.config'
+            base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        d = base / "TakDownloader"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
 
-        config_dir = base_dir / 'TakDownloader'
-        config_dir.mkdir(parents=True, exist_ok=True)
-        return config_dir
+    def claim_dir(self, path, owner):
+        key = norm_dir(path)
+        with self.busy_lock:
+            if key in self.busy_dirs:
+                return self.busy_dirs[key]
+            self.busy_dirs[key] = owner
+            return None
 
-    def setup_tray(self):
-        """Setup system tray icon and menu"""
-        if not PYSTRAY_AVAILABLE:
-            return
+    def release_dir(self, path):
+        with self.busy_lock:
+            self.busy_dirs.pop(norm_dir(path), None)
 
-        try:
-            def create_icon_image():
-                width = 64
-                height = 64
-                if self.dark_mode.get():
-                    bg_color = (45, 45, 45)
-                else:
-                    bg_color = (33, 150, 243)
-                image = Image.new('RGBA', (width, height), (*bg_color, 255))
-                draw = ImageDraw.Draw(image)
-                points = [(24, 16), (24, 48), (48, 32)]
-                draw.polygon(points, fill=(255, 255, 255, 255))
-                return image
-
-            def on_show():
-                self.root.after(0, self.restore_from_tray)
-
-            def on_quit():
-                self.root.after(0, self.quit_application)
-
-            self.tray_icon = pystray.Icon(
-                "tak_downloader",
-                create_icon_image(),
-                "Tak Playlist Downloader",
-                menu=pystray.Menu(
-                    pystray.MenuItem("Show", on_show, default=True),
-                    pystray.MenuItem("Quit", on_quit)
-                )
-            )
-        except Exception as e:
-            print(f"Warning: Could not create tray icon: {e}")
-            self.tray_icon = None
+    # ---------- theme ----------
+    def palette(self):
+        if self.dark_mode.get():
+            return dict(bg="#2d2d2d", fg="#ffffff", select_bg="#0d7377", select_fg="#ffffff", hover_bg="#404040",
+                        entry_bg="#3c3c3c", button_bg="#4a4a4a", trough_bg="#1e1e1e", border="#555555",
+                        disabled_bg="#3a3a3a", disabled_fg="#8a8a8a", text_bg="#1f1f1f", text_fg="#e8e8e8",
+                        muted="#a0a0a0", ok="#5fd35f", bad="#ff6b6b", warn="#e0c040")
+        return dict(bg="#f0f0f0", fg="#000000", select_bg="#0078d4", select_fg="#ffffff", hover_bg="#e0e0e0",
+                    entry_bg="#ffffff", button_bg="#e1e1e1", trough_bg="#d0d0d0", border="#b0b0b0",
+                    disabled_bg="#d8d8d8", disabled_fg="#888888", text_bg="#ffffff", text_fg="#000000",
+                    muted="#666666", ok="#1a7f1a", bad="#c62828", warn="#9a7400")
 
     def setup_styles(self):
-        """Setup ttk styles for the application based on dark mode setting"""
-        self.style = ttk.Style()
-
-        # Use clam theme for better color customization
+        c = self.palette()
+        self.colors = c
+        s = self.style = ttk.Style()
         try:
-            self.style.theme_use('clam')
-        except Exception:
+            s.theme_use("clam")
+        except tk.TclError:
             pass
+        self.root.configure(bg=c["bg"])
+        s.configure(".", background=c["bg"], foreground=c["fg"], bordercolor=c["border"],
+                    lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["trough_bg"],
+                    fieldbackground=c["entry_bg"], selectbackground=c["select_bg"],
+                    selectforeground=c["select_fg"], insertcolor=c["fg"])
+        s.configure("TFrame", background=c["bg"])
+        s.configure("TLabel", background=c["bg"], foreground=c["fg"])
+        s.configure("Muted.TLabel", foreground=c["muted"])
+        s.configure("Ok.TLabel", foreground=c["ok"])
+        s.configure("Bad.TLabel", foreground=c["bad"])
+        s.configure("Header.TLabel", font=("TkDefaultFont", 10, "bold"))
+        s.configure("TLabelframe", background=c["bg"], bordercolor=c["border"])
+        s.configure("TLabelframe.Label", background=c["bg"], foreground=c["fg"])
+        s.configure("TButton", background=c["button_bg"], foreground=c["fg"], padding=(10, 4))
+        s.map("TButton", background=[("disabled", c["disabled_bg"]), ("pressed", c["select_bg"]), ("active", c["hover_bg"])],
+              foreground=[("disabled", c["disabled_fg"]), ("pressed", c["select_fg"])])
+        for w in ("TEntry", "TCombobox", "TSpinbox"):
+            s.configure(w, fieldbackground=c["entry_bg"], foreground=c["fg"], insertcolor=c["fg"],
+                        arrowcolor=c["fg"], padding=3)
+            s.map(w, fieldbackground=[("readonly", c["entry_bg"]), ("disabled", c["disabled_bg"])],
+                  foreground=[("disabled", c["disabled_fg"]), ("readonly", c["fg"])],
+                  selectbackground=[("readonly", c["entry_bg"])], selectforeground=[("readonly", c["fg"])])
+        for w in ("TCheckbutton", "TRadiobutton"):
+            s.configure(w, background=c["bg"], foreground=c["fg"], indicatorbackground=c["entry_bg"])
+            s.map(w, background=[("active", c["bg"])], foreground=[("disabled", c["disabled_fg"])],
+                  indicatorbackground=[("selected", c["select_bg"]), ("active", c["hover_bg"])])
+        s.configure("TNotebook", background=c["bg"], borderwidth=0)
+        s.configure("TNotebook.Tab", background=c["button_bg"], foreground=c["fg"], padding=(12, 5))
+        s.map("TNotebook.Tab", background=[("selected", c["select_bg"]), ("active", c["hover_bg"])],
+              foreground=[("selected", c["select_fg"])])
+        s.configure("TProgressbar", background=c["select_bg"], troughcolor=c["trough_bg"])
+        s.configure("Treeview", background=c["text_bg"], fieldbackground=c["text_bg"], foreground=c["text_fg"])
+        s.map("Treeview", background=[("selected", c["select_bg"])], foreground=[("selected", c["select_fg"])])
+        s.configure("Treeview.Heading", background=c["button_bg"], foreground=c["fg"])
+        s.map("Treeview.Heading", background=[("active", c["hover_bg"])])
+        for orient in ("Vertical", "Horizontal"):
+            s.configure(f"{orient}.TScrollbar", background=c["button_bg"], troughcolor=c["trough_bg"], arrowcolor=c["fg"])
+            s.map(f"{orient}.TScrollbar", background=[("active", c["hover_bg"])])
+        # Combobox drop-down lists are plain Tk listboxes
+        self.root.option_add("*TCombobox*Listbox.background", c["entry_bg"])
+        self.root.option_add("*TCombobox*Listbox.foreground", c["fg"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", c["select_bg"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", c["select_fg"])
 
-        if self.dark_mode.get():
-            # Dark mode colors
-            bg = "#2d2d2d"
-            fg = "#ffffff"
-            select_bg = "#0d7377"
-            select_fg = "#ffffff"
-            hover_bg = "#404040"
-            entry_bg = "#3c3c3c"
-            button_bg = "#4a4a4a"
-            active_bg = "#5a5a5a"
-            trough_bg = "#1e1e1e"
-            running_bg = "#1a5d1a"
-            running_fg = "#ffffff"
-            disabled_bg = "#3a3a3a"
-            disabled_fg = "#6a6a6a"
-            text_bg = "#3c3c3c"
-            text_fg = "#ffffff"
-        else:
-            # Light mode colors
-            bg = "#f0f0f0"
-            fg = "#000000"
-            select_bg = "#0078d4"
-            select_fg = "#ffffff"
-            hover_bg = "#e0e0e0"
-            entry_bg = "#ffffff"
-            button_bg = "#e0e0e0"
-            active_bg = "#c0c0c0"
-            trough_bg = "#d0d0d0"
-            running_bg = "#28a828"
-            running_fg = "#ffffff"
-            disabled_bg = "#d0d0d0"
-            disabled_fg = "#888888"
-            text_bg = "#ffffff"
-            text_fg = "#000000"
+        for widget in self.text_widgets():
+            widget.configure(bg=c["text_bg"], fg=c["text_fg"], insertbackground=c["text_fg"],
+                             selectbackground=c["select_bg"], selectforeground=c["select_fg"],
+                             relief="flat", bd=0, highlightthickness=1, highlightbackground=c["border"],
+                             highlightcolor=c["border"])
+            vbar = getattr(widget, "vbar", None)
+            if vbar is not None:
+                try:
+                    vbar.configure(bg=c["button_bg"], troughcolor=c["trough_bg"], activebackground=c["hover_bg"])
+                except tk.TclError:
+                    pass
+        for canvas in getattr(self, "canvases", []):
+            try:
+                canvas.configure(bg=c["bg"])
+            except tk.TclError:
+                pass
+        if hasattr(self, "task_listbox"):
+            self.task_listbox.configure(bg=c["text_bg"], fg=c["text_fg"], selectbackground=c["select_bg"],
+                                        selectforeground=c["select_fg"], relief="flat", bd=0,
+                                        highlightthickness=1, highlightbackground=c["border"])
+        self._setup_listbox_colors()
 
-        # Configure root window background
-        self.root.configure(bg=bg)
-
-        # Frame styles
-        self.style.configure("TFrame", background=bg)
-        self.style.configure("TLabel", background=bg, foreground=fg)
-        self.style.configure("TLabelframe", background=bg, foreground=fg)
-        self.style.configure("TLabelframe.Label", background=bg, foreground=fg)
-
-        # Button styles
-        self.style.configure("TButton", background=button_bg, foreground=fg, borderwidth=1, padding=6)
-        self.style.map("TButton",
-            background=[("active", hover_bg), ("pressed", select_bg), ("disabled", disabled_bg)],
-            foreground=[("active", fg), ("pressed", select_fg), ("disabled", disabled_fg)])
-
-        # Running button style
-        self.style.configure("Running.TButton", background=running_bg, foreground=running_fg, borderwidth=1, padding=6, font=('TkDefaultFont', 9, 'bold'))
-        self.style.map("Running.TButton",
-            background=[("active", running_bg), ("disabled", running_bg)],
-            foreground=[("active", running_fg), ("disabled", running_fg)])
-
-        # Entry styles
-        self.style.configure("TEntry", fieldbackground=entry_bg, foreground=fg, padding=4)
-        self.style.map("TEntry",
-            fieldbackground=[("focus", entry_bg), ("disabled", entry_bg)],
-            foreground=[("focus", fg), ("disabled", disabled_fg)])
-
-        # Combobox styles
-        self.style.configure("TCombobox", fieldbackground=entry_bg, foreground=fg, padding=4, arrowcolor=fg)
-        self.style.map("TCombobox",
-            fieldbackground=[("readonly", entry_bg), ("disabled", entry_bg)],
-            foreground=[("readonly", fg), ("disabled", disabled_fg)],
-            selectbackground=[("readonly", select_bg)],
-            selectforeground=[("readonly", select_fg)],
-            arrowcolor=[("disabled", disabled_fg)])
-
-        # Notebook styles
-        self.style.configure("TNotebook", background=bg, borderwidth=0, tabmargins=[0, 0, 0, 0])
-        self.style.configure("TNotebook.Tab", background=button_bg, foreground=fg, padding=[12, 6])
-        self.style.map("TNotebook.Tab",
-            background=[("selected", select_bg), ("active", hover_bg)],
-            foreground=[("selected", select_fg), ("active", fg)])
-
-        # Checkbutton styles
-        self.style.configure("TCheckbutton", background=bg, foreground=fg)
-        self.style.map("TCheckbutton",
-            background=[("active", bg), ("disabled", bg)],
-            foreground=[("active", fg), ("disabled", disabled_fg)],
-            indicatorcolor=[("selected", select_bg), ("disabled", disabled_bg)])
-
-        # Progressbar styles
-        self.style.configure("TProgressbar", background=select_bg, troughcolor=trough_bg)
-
-        # Scrollbar styles
-        self.style.configure("Vertical.TScrollbar", background=button_bg, troughcolor=trough_bg, arrowcolor=fg)
-        self.style.configure("Horizontal.TScrollbar", background=button_bg, troughcolor=trough_bg, arrowcolor=fg)
-        self.style.map("Vertical.TScrollbar",
-            background=[("active", hover_bg), ("pressed", select_bg)],
-            arrowcolor=[("active", fg), ("pressed", select_fg)])
-        self.style.map("Horizontal.TScrollbar",
-            background=[("active", hover_bg), ("pressed", select_bg)],
-            arrowcolor=[("active", fg), ("pressed", select_fg)])
-
-        # Separator styles
-        self.style.configure("TSeparator", background=trough_bg)
-
-        # Configure TK widgets
-        for widget in [self.download_status, self.retry_status, self.move_status,
-                       self.details_text, self.task_logs, self.wayback_results]:
-            if widget:
-                widget.configure(
-                    bg=text_bg,
-                    fg=text_fg,
-                    insertbackground=text_fg,
-                    selectbackground=select_bg,
-                    selectforeground=select_fg,
-                    relief="flat",
-                    bd=0,
-                    highlightthickness=0
-                )
-
-        if hasattr(self, 'task_listbox') and self.task_listbox:
-            self.task_listbox.configure(
-                bg=entry_bg,
-                fg=fg,
-                selectbackground=select_bg,
-                selectforeground=select_fg,
-                activestyle="none",
-                relief="flat",
-                bd=0,
-                highlightthickness=0
-            )
-
-        if hasattr(self, 'notebook') and self.notebook:
-            self.notebook.configure(style="TNotebook")
-            for tab in [self.download_tab, self.retry_tab, self.move_tab,
-                        self.scheduler_tab, self.settings_tab, self.wayback_tab]:
-                if tab:
-                    tab.configure(style="TFrame")
-
-        self.root.update_idletasks()
+    def text_widgets(self):
+        names = ("download_status", "retry_status", "details_text", "task_logs", "wayback_results")
+        return [getattr(self, n) for n in names if getattr(self, n, None) is not None]
 
     def _setup_listbox_colors(self):
-        """Setup color dictionary for the task listbox"""
-        if self.dark_mode.get():
-            self.task_colors = {
-                "running": "#00ff00",
-                "interrupted": "#ffff00",
-                "enabled": "#ffffff",
-                "disabled": "#888888"
-            }
-        else:
-            self.task_colors = {
-                "running": "#008800",
-                "interrupted": "#aa8800",
-                "enabled": "#000000",
-                "disabled": "#888888"
-            }
-
-        if hasattr(self, 'task_listbox') and self.task_listbox:
+        c = self.palette()
+        self.task_colors = {"running": c["ok"], "interrupted": c["warn"], "enabled": c["text_fg"], "disabled": c["disabled_fg"]}
+        if hasattr(self, "task_listbox"):
             self.update_task_list()
 
+    def toggle_dark_mode(self):
+        self.setup_styles()
+        self.save_settings()
+
+    def make_scrollable(self, parent):
+        """Canvas + inner frame that stretches horizontally and scrolls with the wheel only while hovered."""
+        canvas = tk.Canvas(parent, highlightthickness=0, bd=0, bg=self.palette()["bg"])
+        vscroll = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vscroll.pack(side="right", fill="y")
+
+        canvas._tak_inner = inner
+        if not hasattr(self, "canvases"):
+            self.canvases = []
+            # One global handler: scroll the scrollable canvas under the pointer (never a hidden one)
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.bind_all(seq, self._on_mousewheel, add="+")
+        self.canvases.append(canvas)
+        canvas.bind("<Destroy>", lambda e, cv=canvas: self.canvases.remove(cv) if cv in self.canvases else None)
+        return inner
+
+    def _on_mousewheel(self, event):
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except (tk.TclError, KeyError):
+            return
+        w = widget
+        while w is not None:
+            if isinstance(w, (tk.Text, tk.Listbox, ttk.Treeview)):
+                return  # these scroll themselves
+            if isinstance(w, tk.Canvas) and w in self.canvases:
+                if w._tak_inner.winfo_height() <= w.winfo_height():
+                    return
+                if event.num == 4:
+                    step = -3
+                elif event.num == 5:
+                    step = 3
+                elif abs(event.delta) >= 120:
+                    step = int(-event.delta / 120) * 3
+                else:
+                    step = -int(event.delta)
+                w.yview_scroll(step, "units")
+                return
+            w = w.master
+
+    # ---------- system tray ----------
+    @property
+    def tray_enabled(self):
+        return PYSTRAY_AVAILABLE and self.tray_var.get()
+
+    def toggle_tray(self):
+        if self.tray_enabled:
+            self.setup_tray()
+        elif self.tray_icon is not None and not self.minimized_to_tray:
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
+            self.tray_icon = None
+        self.save_settings()
+
+    def setup_tray(self):
+        if not self.tray_enabled or self.tray_icon is not None:
+            return
+        try:
+            image = Image.new("RGBA", (64, 64), (33, 150, 243, 255))
+            ImageDraw.Draw(image).polygon([(24, 16), (24, 48), (48, 32)], fill=(255, 255, 255, 255))
+            self.tray_icon = pystray.Icon(
+                "tak_downloader", image, "Tak Playlist Downloader",
+                menu=pystray.Menu(
+                    pystray.MenuItem("Show", lambda: self.ui(self.restore_from_tray), default=True),
+                    pystray.MenuItem("Quit", lambda: self.ui(self.quit_application)),
+                ))
+        except Exception as e:
+            print(f"Warning: could not create tray icon: {e}")
+            self.tray_icon = None
+
     def minimize_to_tray(self):
-        """Minimize the application to system tray"""
-        if not PYSTRAY_AVAILABLE or not self.tray_icon:
+        if not self.tray_enabled or self.tray_icon is None:
             self.root.iconify()
             return
-
         if self.minimized_to_tray:
             return
-
         self.minimized_to_tray = True
         self.root.withdraw()
+        if not self.tray_running:
+            self.tray_running = True
+            threading.Thread(target=self._run_tray, daemon=True).start()
 
-        if self.tray_icon and not getattr(self.tray_icon, '_running', False):
-            def run_tray():
-                try:
-                    self.tray_icon.run()
-                except Exception as e:
-                    print(f"Tray icon error: {e}")
-
-            self.tray_thread = threading.Thread(target=run_tray, daemon=True)
-            self.tray_thread.start()
+    def _run_tray(self):
+        try:
+            self.tray_icon.run()
+        except Exception as e:
+            print(f"Tray icon error: {e}")
+        finally:
+            self.tray_running = False
 
     def restore_from_tray(self):
-        """Restore the application from system tray"""
         self.minimized_to_tray = False
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
-
-        if self.tray_icon:
+        if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
             except Exception:
                 pass
             self.tray_icon = None
-            self.root.after(100, self.setup_tray)
+            self.root.after(300, self.setup_tray)
+
+    def on_closing(self):
+        if self.tray_enabled and self.tray_icon is not None:
+            self.minimize_to_tray()
+            return
+        busy = self.processes and any(p.poll() is None for p in self.processes.values())
+        busy = busy or any(t.running for t in self.tasks.values())
+        if busy and not messagebox.askyesno("Quit", "Downloads are still running. Stop them and quit?"):
+            return
+        self.quit_application()
 
     def quit_application(self):
-        """Properly quit the application"""
-        self.minimized_to_tray = False
         self.save_settings()
-        self.save_tasks()
+        self.save_tasks(force=True)
+        self._stop_timers()
         self.scheduler_running = False
-
-        if hasattr(self, 'scheduled_timers'):
-            for timer in self.scheduled_timers:
-                try:
-                    timer.cancel()
-                except Exception:
-                    pass
-
-        for task_id, task in self.tasks.items():
-            if task.running and task.process:
-                try:
-                    task.process.terminate()
-                except Exception:
-                    pass
-
-        if self.tray_icon:
+        self.cleanup()
+        if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
             except Exception:
                 pass
-
-        self.root.quit()
-        self.root.destroy()
-        sys.exit(0)
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def cleanup(self):
-        """Clean up running processes on exit"""
         self.scheduler_running = False
-        for task_id, task in self.tasks.items():
-            if task.running and task.process:
-                try:
-                    task.process.terminate()
-                except Exception:
-                    pass
+        for proc in list(self.processes.values()):
+            kill_process_tree(proc)
+        for task in list(self.tasks.values()):
+            kill_process_tree(task.process)
 
+    # ---------- UI ----------
     def setup_ui(self):
-        """Setup the entire user interface"""
-        main_frame = ttk.Frame(self.root, padding="5")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-
-        self.notebook = ttk.Notebook(main_frame)
+        main = ttk.Frame(self.root, padding=5)
+        main.pack(fill=tk.BOTH, expand=True)
+        self.notebook = ttk.Notebook(main)
         self.notebook.pack(fill=tk.BOTH, expand=True)
-
-        # Create tabs
         self.download_tab = ttk.Frame(self.notebook)
         self.retry_tab = ttk.Frame(self.notebook)
-        self.move_tab = ttk.Frame(self.notebook)
+        self.wayback_tab = ttk.Frame(self.notebook)
         self.scheduler_tab = ttk.Frame(self.notebook)
         self.settings_tab = ttk.Frame(self.notebook)
-        self.wayback_tab = ttk.Frame(self.notebook)
-
-        self.notebook.add(self.wayback_tab, text="Archive Check")
         self.notebook.add(self.download_tab, text="Download Playlist")
         self.notebook.add(self.retry_tab, text="Retry Failed")
-        self.notebook.add(self.move_tab, text="Move Recovered")
+        self.notebook.add(self.wayback_tab, text="Archive Check")
         self.notebook.add(self.scheduler_tab, text="Scheduler")
         self.notebook.add(self.settings_tab, text="Settings")
-
         self.setup_download_tab()
         self.setup_retry_tab()
-        self.setup_move_tab()
+        self.setup_wayback_tab()
         self.setup_scheduler_tab()
         self.setup_settings_tab()
-        self.setup_wayback_tab()
+
+    def _dir_row(self, parent, row, label):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky=tk.W, pady=3, padx=(0, 6))
+        entry = ttk.Entry(parent)
+        entry.grid(row=row, column=1, sticky=tk.EW, pady=3)
+        entry.bind("<KeyRelease>", lambda e: self.schedule_save_settings())
+        ttk.Button(parent, text="Browse", command=lambda: self.browse_folder(entry)).grid(row=row, column=2, padx=3)
+        ttk.Button(parent, text="Use Current", command=lambda: self.set_current_path(entry)).grid(row=row, column=3, padx=3)
+        return entry
+
+    def _combo(self, parent, values, width):
+        cb = ttk.Combobox(parent, values=values, width=width, state="readonly")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.schedule_save_settings())
+        return cb
+
+    def _progress_area(self, parent, row):
+        frame = ttk.LabelFrame(parent, text="Progress", padding=8)
+        frame.grid(row=row, column=0, columnspan=4, sticky=tk.NSEW, pady=5)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        bar = ttk.Progressbar(frame, mode="determinate", maximum=100, value=0)
+        bar.grid(row=0, column=0, sticky=tk.EW, pady=3)
+        label = ttk.Label(frame, text="Idle", style="Muted.TLabel")
+        label.grid(row=1, column=0, sticky=tk.W)
+        text = scrolledtext.ScrolledText(frame, height=10, wrap=tk.WORD)
+        text.grid(row=2, column=0, sticky=tk.NSEW, pady=3)
+        parent.rowconfigure(row, weight=1)
+        return bar, label, text
 
     def setup_download_tab(self):
-        """Setup the Download Playlist tab"""
-        main_frame = ttk.Frame(self.download_tab, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        main_frame.columnconfigure(1, weight=1)
+        f = ttk.Frame(self.download_tab, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+        f.columnconfigure(1, weight=1)
 
-        ttk.Label(main_frame, text="Playlist URL:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.download_url = ttk.Entry(main_frame, width=80)
-        self.download_url.grid(row=0, column=1, columnspan=3, sticky=tk.W+tk.E, pady=3)
-        self.download_url.bind('<KeyRelease>', lambda e: self.save_settings())
+        ttk.Label(f, text="Playlist URL:").grid(row=0, column=0, sticky=tk.W, pady=3, padx=(0, 6))
+        self.download_url = ttk.Entry(f)
+        self.download_url.grid(row=0, column=1, columnspan=3, sticky=tk.EW, pady=3)
+        self.download_url.bind("<KeyRelease>", lambda e: self.schedule_save_settings())
+        self.download_output = self._dir_row(f, 1, "Output Directory:")
 
-        ttk.Label(main_frame, text="Output Directory:").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.download_output = ttk.Entry(main_frame, width=70)
-        self.download_output.grid(row=1, column=1, sticky=tk.W+tk.E, pady=3)
-        self.download_output.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Button(main_frame, text="Browse", command=lambda: self.browse_folder(self.download_output)).grid(row=1, column=2, padx=3)
-        ttk.Button(main_frame, text="Use Current", command=lambda: self.set_current_path(self.download_output)).grid(row=1, column=3, padx=3)
-
-        ttk.Label(main_frame, text="Note: All logs and settings are stored in '.TakData' subfolder", foreground="gray").grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=2)
-
-        ttk.Separator(main_frame, orient='horizontal').grid(row=3, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-
-        options_frame = ttk.LabelFrame(main_frame, text="Options", padding="8")
-        options_frame.grid(row=4, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-        options_frame.columnconfigure(1, weight=0)
-        options_frame.columnconfigure(3, weight=1)
-
-        ttk.Label(options_frame, text="Sleep Interval (seconds):").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.download_sleep = ttk.Entry(options_frame, width=10)
-        self.download_sleep.grid(row=0, column=1, sticky=tk.W, pady=3)
-        self.download_sleep.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Label(options_frame, text="(0 = no delay, default: 11)").grid(row=0, column=2, sticky=tk.W, padx=5)
-
-        ttk.Label(options_frame, text="Format:").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.download_format = ttk.Combobox(options_frame, values=["mp3", "m4a", "opus", "flac", "wav", "mp4", "webm", "mkv"], width=10)
-        self.download_format.grid(row=1, column=1, sticky=tk.W, pady=3)
-        self.download_format.bind('<<ComboboxSelected>>', lambda e: self.save_settings())
-
-        ttk.Label(options_frame, text="Quality:").grid(row=1, column=2, sticky=tk.W, pady=3, padx=10)
-        self.download_quality = ttk.Combobox(options_frame, values=["low", "mid", "high"], width=8)
-        self.download_quality.grid(row=1, column=3, sticky=tk.W, pady=3)
-        self.download_quality.bind('<<ComboboxSelected>>', lambda e: self.save_settings())
-
+        opts = ttk.LabelFrame(f, text="Options", padding=8)
+        opts.grid(row=3, column=0, columnspan=4, sticky=tk.EW, pady=5)
+        opts.columnconfigure(4, weight=1)
+        ttk.Label(opts, text="Delay (s):").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.download_sleep = ttk.Entry(opts, width=8)
+        self.download_sleep.grid(row=0, column=1, sticky=tk.W, pady=3, padx=(4, 12))
+        self.download_sleep.bind("<KeyRelease>", lambda e: self.schedule_save_settings())
+        ttk.Label(opts, text="Format:").grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.download_format = self._combo(opts, FORMATS, 8)
+        self.download_format.grid(row=1, column=1, sticky=tk.W, pady=3, padx=(4, 12))
+        ttk.Label(opts, text="Quality:").grid(row=1, column=2, sticky=tk.W, pady=3)
+        self.download_quality = self._combo(opts, QUALITIES, 8)
+        self.download_quality.grid(row=1, column=3, sticky=tk.W, pady=3, padx=4)
         self.download_archive = tk.BooleanVar()
-        ttk.Checkbutton(options_frame, text="Enable Archive Recovery (-a)", variable=self.download_archive, command=self.save_settings).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=3)
+        ttk.Checkbutton(opts, text="Archive recovery", variable=self.download_archive,
+                        command=self.schedule_save_settings).grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=3)
+        btns = ttk.Frame(opts)
+        btns.grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(5, 0))
+        ttk.Button(btns, text="Load Settings from Folder",
+                   command=lambda: self.load_config_from_folder(self.download_output.get())).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Add to Scheduler", command=self.add_current_to_scheduler).pack(side=tk.LEFT)
 
-        ttk.Button(options_frame, text="Load Settings from Folder", command=lambda: self.load_config_from_folder(self.download_output.get())).grid(row=2, column=2, columnspan=2, sticky=tk.E, pady=3)
+        self.download_progress, self.download_progress_label, self.download_status = self._progress_area(f, 4)
 
-        ttk.Button(options_frame, text="Add Current Settings to Scheduler", command=self.add_current_to_scheduler).grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=5)
-
-        progress_frame = ttk.LabelFrame(main_frame, text="Progress", padding="8")
-        progress_frame.grid(row=5, column=0, columnspan=4, sticky=tk.W+tk.E+tk.N+tk.S, pady=5)
-        progress_frame.columnconfigure(0, weight=1)
-        progress_frame.rowconfigure(1, weight=1)
-
-        self.download_progress = ttk.Progressbar(progress_frame, mode='indeterminate')
-        self.download_progress.grid(row=0, column=0, sticky=tk.W+tk.E, pady=3)
-
-        self.download_status = scrolledtext.ScrolledText(progress_frame, height=10, width=80)
-        self.download_status.grid(row=1, column=0, sticky=tk.W+tk.E+tk.N+tk.S, pady=3)
-
-        main_frame.rowconfigure(5, weight=1)
-
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=6, column=0, columnspan=4, pady=8)
-
-        self.download_btn = ttk.Button(button_frame, text="Start Download", command=lambda: self.run_script("download"))
+        bf = ttk.Frame(f)
+        bf.grid(row=5, column=0, columnspan=4, pady=8)
+        self.download_btn = ttk.Button(bf, text="Start Download", command=lambda: self.run_script("download"))
         self.download_btn.pack(side=tk.LEFT, padx=5)
-
-        ttk.Button(button_frame, text="Stop", command=self.stop_current_download).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Clear Output", command=lambda: self.download_status.delete(1.0, tk.END)).pack(side=tk.LEFT, padx=5)
+        self.download_stop_btn = ttk.Button(bf, text="Stop", state=tk.DISABLED, command=lambda: self.stop_script("download"))
+        self.download_stop_btn.pack(side=tk.LEFT, padx=5)
+        ttk.Button(bf, text="Clear Output", command=lambda: self.download_status.delete("1.0", tk.END)).pack(side=tk.LEFT, padx=5)
 
     def setup_retry_tab(self):
-        """Setup the Retry Failed tab"""
-        main_frame = ttk.Frame(self.retry_tab, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        main_frame.columnconfigure(1, weight=1)
+        f = ttk.Frame(self.retry_tab, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+        f.columnconfigure(1, weight=1)
+        self.retry_output = self._dir_row(f, 0, "Music Folder:")
 
-        ttk.Label(main_frame, text="Working Directory:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.retry_output = ttk.Entry(main_frame, width=70)
-        self.retry_output.grid(row=0, column=1, sticky=tk.W+tk.E, pady=3)
-        self.retry_output.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Button(main_frame, text="Browse", command=lambda: self.browse_folder(self.retry_output)).grid(row=0, column=2, padx=3)
-        ttk.Button(main_frame, text="Use Current", command=lambda: self.set_current_path(self.retry_output)).grid(row=0, column=3, padx=3)
+        opts = ttk.LabelFrame(f, text="Options", padding=8)
+        opts.grid(row=2, column=0, columnspan=4, sticky=tk.EW, pady=5)
+        opts.columnconfigure(4, weight=1)
+        ttk.Label(opts, text="Delay (s):").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.retry_sleep = ttk.Entry(opts, width=8)
+        self.retry_sleep.grid(row=0, column=1, sticky=tk.W, pady=3, padx=(4, 12))
+        self.retry_sleep.bind("<KeyRelease>", lambda e: self.schedule_save_settings())
+        ttk.Label(opts, text="Format:").grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.retry_format = self._combo(opts, FORMATS, 8)
+        self.retry_format.grid(row=1, column=1, sticky=tk.W, pady=3, padx=(4, 12))
+        ttk.Label(opts, text="Quality:").grid(row=1, column=2, sticky=tk.W, pady=3)
+        self.retry_quality = self._combo(opts, QUALITIES, 8)
+        self.retry_quality.grid(row=1, column=3, sticky=tk.W, pady=3, padx=4)
+        ttk.Button(opts, text="Load Settings from Folder",
+                   command=lambda: self.load_config_from_folder(self.retry_output.get())).grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(5, 0))
 
-        ttk.Label(main_frame, text="Note: All logs and settings are stored in '.TakData' subfolder", foreground="gray").grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=2)
+        self.retry_progress, self.retry_progress_label, self.retry_status = self._progress_area(f, 3)
 
-        ttk.Separator(main_frame, orient='horizontal').grid(row=2, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-
-        options_frame = ttk.LabelFrame(main_frame, text="Options", padding="8")
-        options_frame.grid(row=3, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-        options_frame.columnconfigure(1, weight=0)
-        options_frame.columnconfigure(3, weight=1)
-
-        ttk.Label(options_frame, text="Sleep Interval (seconds):").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.retry_sleep = ttk.Entry(options_frame, width=10)
-        self.retry_sleep.grid(row=0, column=1, sticky=tk.W, pady=3)
-        self.retry_sleep.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Label(options_frame, text="(default: 11)").grid(row=0, column=2, sticky=tk.W, padx=5)
-
-        ttk.Label(options_frame, text="Format:").grid(row=1, column=0, sticky=tk.W, pady=3)
-        self.retry_format = ttk.Combobox(options_frame, values=["mp3", "m4a", "opus", "flac", "wav", "mp4", "webm", "mkv"], width=10)
-        self.retry_format.grid(row=1, column=1, sticky=tk.W, pady=3)
-        self.retry_format.bind('<<ComboboxSelected>>', lambda e: self.save_settings())
-
-        ttk.Label(options_frame, text="Quality:").grid(row=1, column=2, sticky=tk.W, pady=3, padx=10)
-        self.retry_quality = ttk.Combobox(options_frame, values=["low", "mid", "high"], width=8)
-        self.retry_quality.grid(row=1, column=3, sticky=tk.W, pady=3)
-        self.retry_quality.bind('<<ComboboxSelected>>', lambda e: self.save_settings())
-
-        ttk.Button(options_frame, text="Load Settings from Folder", command=lambda: self.load_config_from_folder(self.retry_output.get())).grid(row=2, column=2, columnspan=2, sticky=tk.E, pady=3)
-
-        progress_frame = ttk.LabelFrame(main_frame, text="Progress", padding="8")
-        progress_frame.grid(row=4, column=0, columnspan=4, sticky=tk.W+tk.E+tk.N+tk.S, pady=5)
-        progress_frame.columnconfigure(0, weight=1)
-        progress_frame.rowconfigure(1, weight=1)
-
-        self.retry_progress = ttk.Progressbar(progress_frame, mode='indeterminate')
-        self.retry_progress.grid(row=0, column=0, sticky=tk.W+tk.E, pady=3)
-
-        self.retry_status = scrolledtext.ScrolledText(progress_frame, height=10, width=80)
-        self.retry_status.grid(row=1, column=0, sticky=tk.W+tk.E+tk.N+tk.S, pady=3)
-
-        main_frame.rowconfigure(4, weight=1)
-
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=5, column=0, columnspan=4, pady=8)
-
-        self.retry_btn = ttk.Button(button_frame, text="Start Retry", command=lambda: self.run_script("retry"))
+        bf = ttk.Frame(f)
+        bf.grid(row=4, column=0, columnspan=4, pady=8)
+        self.retry_btn = ttk.Button(bf, text="Start Retry", command=lambda: self.run_script("retry"))
         self.retry_btn.pack(side=tk.LEFT, padx=5)
+        self.retry_stop_btn = ttk.Button(bf, text="Stop", state=tk.DISABLED, command=lambda: self.stop_script("retry"))
+        self.retry_stop_btn.pack(side=tk.LEFT, padx=5)
+        ttk.Button(bf, text="Clear Output", command=lambda: self.retry_status.delete("1.0", tk.END)).pack(side=tk.LEFT, padx=5)
 
-        ttk.Button(button_frame, text="Stop", command=self.stop_current_download).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Clear Output", command=lambda: self.retry_status.delete(1.0, tk.END)).pack(side=tk.LEFT, padx=5)
+    def setup_wayback_tab(self):
+        f = ttk.Frame(self.wayback_tab, padding=10)
+        f.pack(fill=tk.BOTH, expand=True)
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(4, weight=1)
+        self.wayback_output = self._dir_row(f, 0, "Music Folder:")
 
-    def setup_move_tab(self):
-        """Setup the Move Recovered tab"""
-        main_frame = ttk.Frame(self.move_tab, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        main_frame.columnconfigure(1, weight=1)
+        src = ttk.LabelFrame(f, text="Check", padding=8)
+        src.grid(row=1, column=0, columnspan=4, sticky=tk.EW, pady=5)
+        self.wayback_source = tk.StringVar(value="failed")
+        ttk.Radiobutton(src, text="Failed", variable=self.wayback_source,
+                        value="failed").pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Radiobutton(src, text="Permanently failed",
+                        variable=self.wayback_source, value="permanent").pack(side=tk.LEFT)
 
-        ttk.Label(main_frame, text="Working Directory:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.move_output = ttk.Entry(main_frame, width=70)
-        self.move_output.grid(row=0, column=1, sticky=tk.W+tk.E, pady=3)
-        self.move_output.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Button(main_frame, text="Browse", command=lambda: self.browse_folder(self.move_output)).grid(row=0, column=2, padx=3)
-        ttk.Button(main_frame, text="Use Current", command=lambda: self.set_current_path(self.move_output)).grid(row=0, column=3, padx=3)
+        bf = ttk.Frame(f)
+        bf.grid(row=2, column=0, columnspan=4, pady=6)
+        self.wayback_check_btn = ttk.Button(bf, text="Check Archives", command=self.run_wayback_check)
+        self.wayback_check_btn.pack(side=tk.LEFT, padx=5)
+        ttk.Button(bf, text="Stop", command=self.stop_wayback_check).pack(side=tk.LEFT, padx=5)
+        ttk.Button(bf, text="Clear Results", command=self.clear_wayback).pack(side=tk.LEFT, padx=5)
+        ttk.Button(bf, text="Copy All Links", command=self.copy_wayback_links).pack(side=tk.LEFT, padx=5)
+        ttk.Button(bf, text="Export Results...", command=self.export_wayback_results).pack(side=tk.LEFT, padx=5)
+        self.wayback_records = []
 
-        ttk.Label(main_frame, text="Note: All logs and settings are stored in '.TakData' subfolder", foreground="gray").grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=2)
+        self.wayback_progress = ttk.Progressbar(f, mode="determinate")
+        self.wayback_progress.grid(row=3, column=0, columnspan=4, sticky=tk.EW, pady=3)
 
-        ttk.Separator(main_frame, orient='horizontal').grid(row=2, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
+        rf = ttk.LabelFrame(f, text="Results", padding=8)
+        rf.grid(row=4, column=0, columnspan=4, sticky=tk.NSEW, pady=5)
+        rf.columnconfigure(0, weight=1)
+        rf.rowconfigure(0, weight=1)
+        cols = ("status", "video_id", "title", "url")
+        self.wayback_tree = ttk.Treeview(rf, columns=cols, show="headings", height=10)
+        for col, text, width, stretch in (("status", "Status", 170, False), ("video_id", "Video ID", 110, False),
+                                          ("title", "Title", 300, True), ("url", "URL", 380, True)):
+            self.wayback_tree.heading(col, text=text)
+            self.wayback_tree.column(col, width=width, minwidth=80, stretch=stretch)
+        ys = ttk.Scrollbar(rf, orient="vertical", command=self.wayback_tree.yview)
+        xs = ttk.Scrollbar(rf, orient="horizontal", command=self.wayback_tree.xview)
+        self.wayback_tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        self.wayback_tree.grid(row=0, column=0, sticky=tk.NSEW)
+        ys.grid(row=0, column=1, sticky=tk.NS)
+        xs.grid(row=1, column=0, sticky=tk.EW)
+        self.wayback_tree.bind("<Double-1>", self.open_wayback_url)
 
-        options_frame = ttk.LabelFrame(main_frame, text="Options", padding="8")
-        options_frame.grid(row=3, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-        options_frame.columnconfigure(1, weight=0)
-        options_frame.columnconfigure(3, weight=1)
-
-        ttk.Label(options_frame, text="Target Format:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.move_format = ttk.Combobox(options_frame, values=["mp3", "m4a", "opus", "flac", "wav", "mp4", "webm", "mkv"], width=10)
-        self.move_format.grid(row=0, column=1, sticky=tk.W, pady=3)
-        self.move_format.bind('<<ComboboxSelected>>', lambda e: self.save_settings())
-
-        ttk.Label(options_frame, text="Quality:").grid(row=0, column=2, sticky=tk.W, pady=3, padx=10)
-        self.move_quality = ttk.Combobox(options_frame, values=["low", "mid", "high"], width=8)
-        self.move_quality.grid(row=0, column=3, sticky=tk.W, pady=3)
-        self.move_quality.bind('<<ComboboxSelected>>', lambda e: self.save_settings())
-
-        ttk.Button(options_frame, text="Load Settings from Folder", command=lambda: self.load_config_from_folder(self.move_output.get())).grid(row=1, column=2, columnspan=2, sticky=tk.E, pady=3)
-
-        progress_frame = ttk.LabelFrame(main_frame, text="Progress", padding="8")
-        progress_frame.grid(row=4, column=0, columnspan=4, sticky=tk.W+tk.E+tk.N+tk.S, pady=5)
-        progress_frame.columnconfigure(0, weight=1)
-        progress_frame.rowconfigure(1, weight=1)
-
-        self.move_progress = ttk.Progressbar(progress_frame, mode='indeterminate')
-        self.move_progress.grid(row=0, column=0, sticky=tk.W+tk.E, pady=3)
-
-        self.move_status = scrolledtext.ScrolledText(progress_frame, height=10, width=80)
-        self.move_status.grid(row=1, column=0, sticky=tk.W+tk.E+tk.N+tk.S, pady=3)
-
-        main_frame.rowconfigure(4, weight=1)
-
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=5, column=0, columnspan=4, pady=8)
-
-        self.move_btn = ttk.Button(button_frame, text="Start Move/Convert", command=lambda: self.run_script("move"))
-        self.move_btn.pack(side=tk.LEFT, padx=5)
-
-        ttk.Button(button_frame, text="Stop", command=self.stop_current_download).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Clear Output", command=lambda: self.move_status.delete(1.0, tk.END)).pack(side=tk.LEFT, padx=5)
+        self.wayback_results = scrolledtext.ScrolledText(f, height=6, wrap=tk.WORD)
+        self.wayback_results.grid(row=5, column=0, columnspan=4, sticky=tk.EW, pady=5)
 
     def setup_scheduler_tab(self):
-        """Setup the Scheduler tab with multiple tasks support"""
-        main_frame = ttk.Frame(self.scheduler_tab, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
+        main = ttk.Frame(self.scheduler_tab, padding=10)
+        main.pack(fill=tk.BOTH, expand=True)
+        main.columnconfigure(0, weight=1, uniform="sched")
+        main.columnconfigure(1, weight=1, uniform="sched")
+        main.rowconfigure(0, weight=1)
 
-        left_panel = ttk.Frame(main_frame)
-        left_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
-
-        ttk.Label(left_panel, text="Scheduled Tasks", font=('TkDefaultFont', 10, 'bold')).pack(anchor=tk.W, pady=5)
-
-        task_list_frame = ttk.Frame(left_panel)
-        task_list_frame.pack(fill=tk.BOTH, expand=True)
-
-        task_scrollbar = ttk.Scrollbar(task_list_frame)
-        task_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self.task_listbox = tk.Listbox(task_list_frame, yscrollcommand=task_scrollbar.set, height=15, selectmode=tk.SINGLE, activestyle="none")
+        left = ttk.Frame(main)
+        left.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 5))
+        left.rowconfigure(1, weight=1)
+        left.columnconfigure(0, weight=1)
+        ttk.Label(left, text="Scheduled Tasks", style="Header.TLabel").grid(row=0, column=0, sticky=tk.W, pady=5)
+        lf = ttk.Frame(left)
+        lf.grid(row=1, column=0, sticky=tk.NSEW)
+        sb = ttk.Scrollbar(lf)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.task_listbox = tk.Listbox(lf, yscrollcommand=sb.set, height=12, selectmode=tk.SINGLE,
+                                       activestyle="none", exportselection=False)
         self.task_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        task_scrollbar.config(command=self.task_listbox.yview)
+        sb.config(command=self.task_listbox.yview)
+        self.task_listbox.bind("<<ListboxSelect>>", self.on_task_select)
+        self.task_listbox.bind("<Double-1>", lambda e: self.show_edit_task_dialog())
 
-        self._setup_listbox_colors()
-
-        self.task_listbox.bind('<<ListboxSelect>>', self.on_task_select)
-
-        task_btn_frame = ttk.Frame(left_panel)
-        task_btn_frame.pack(fill=tk.X, pady=5)
-
-        ttk.Button(task_btn_frame, text="Add Task", command=self.show_add_task_dialog).pack(side=tk.LEFT, padx=2)
-        ttk.Button(task_btn_frame, text="Edit Task", command=self.show_edit_task_dialog).pack(side=tk.LEFT, padx=2)
-        ttk.Button(task_btn_frame, text="Delete Task", command=self.delete_task).pack(side=tk.LEFT, padx=2)
-
-        self.run_now_btn = ttk.Button(task_btn_frame, text="▶ Run Now", command=self.run_task_now)
-        self.run_now_btn.pack(side=tk.LEFT, padx=2)
-
-        self.clear_interrupted_btn = ttk.Button(task_btn_frame, text="⟳ Clear Interrupted", command=self.clear_interrupted_task)
-        self.clear_interrupted_btn.pack(side=tk.LEFT, padx=2)
-
-        self.force_reset_btn = ttk.Button(task_btn_frame, text="⚠ Force Reset", command=self.force_reset_task)
-        self.force_reset_btn.pack(side=tk.LEFT, padx=2)
-
+        # Two rows of buttons so nothing gets cut off at small window widths
+        btns = ttk.Frame(left)
+        btns.grid(row=2, column=0, sticky=tk.EW, pady=5)
+        for i in range(3):
+            btns.columnconfigure(i, weight=1)
+        for i, (text, cmd) in enumerate((("Add Task", self.show_add_task_dialog), ("Edit Task", self.show_edit_task_dialog),
+                                         ("Delete Task", self.delete_task), ("Run Now", self.run_task_now),
+                                         ("Clear Interrupted", self.clear_interrupted_task),
+                                         ("Force Reset", self.force_reset_task))):
+            ttk.Button(btns, text=text, command=cmd).grid(row=i // 3, column=i % 3, sticky=tk.EW, padx=2, pady=2)
         self.enable_task_var = tk.BooleanVar()
-        ttk.Checkbutton(left_panel, text="Task Enabled", variable=self.enable_task_var, command=self.toggle_task_enabled).pack(anchor=tk.W, pady=5)
+        ttk.Checkbutton(left, text="Task enabled", variable=self.enable_task_var,
+                        command=self.toggle_task_enabled).grid(row=3, column=0, sticky=tk.W, pady=5)
 
-        right_panel = ttk.Frame(main_frame)
-        right_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(5, 0))
-
-        details_frame = ttk.LabelFrame(right_panel, text="Task Details", padding="8")
-        details_frame.pack(fill=tk.X, pady=5)
-
-        self.details_text = scrolledtext.ScrolledText(details_frame, height=8, width=50)
+        right = ttk.Frame(main)
+        right.grid(row=0, column=1, sticky=tk.NSEW, padx=(5, 0))
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
+        df = ttk.LabelFrame(right, text="Task Details", padding=8)
+        df.grid(row=0, column=0, sticky=tk.EW, pady=5)
+        self.details_text = scrolledtext.ScrolledText(df, height=10, wrap=tk.WORD)
         self.details_text.pack(fill=tk.BOTH, expand=True)
-
-        logs_frame = ttk.LabelFrame(right_panel, text="Task Logs", padding="8")
-        logs_frame.pack(fill=tk.BOTH, expand=True, pady=5)
-
-        self.task_logs = scrolledtext.ScrolledText(logs_frame, height=10, width=50)
+        lg = ttk.LabelFrame(right, text="Task Logs", padding=8)
+        lg.grid(row=1, column=0, sticky=tk.NSEW, pady=5)
+        self.task_logs = scrolledtext.ScrolledText(lg, height=10, wrap=tk.WORD)
         self.task_logs.pack(fill=tk.BOTH, expand=True)
-
-        scheduler_control_frame = ttk.Frame(right_panel)
-        scheduler_control_frame.pack(fill=tk.X, pady=5)
-
-        self.start_scheduler_btn = ttk.Button(scheduler_control_frame, text="▶ Start Scheduler", command=self.start_global_scheduler)
+        ctrl = ttk.Frame(right)
+        ctrl.grid(row=2, column=0, sticky=tk.EW, pady=5)
+        self.start_scheduler_btn = ttk.Button(ctrl, text="Start Scheduler", command=self.start_global_scheduler)
         self.start_scheduler_btn.pack(side=tk.LEFT, padx=5)
-
-        self.stop_scheduler_btn = ttk.Button(scheduler_control_frame, text="⏹ Stop Scheduler", command=self.stop_global_scheduler, state=tk.DISABLED)
+        self.stop_scheduler_btn = ttk.Button(ctrl, text="Stop Scheduler", command=self.stop_global_scheduler, state=tk.DISABLED)
         self.stop_scheduler_btn.pack(side=tk.LEFT, padx=5)
-
-        self.scheduler_status_label = ttk.Label(scheduler_control_frame, text="Scheduler: STOPPED", foreground="red")
+        self.scheduler_status_label = ttk.Label(ctrl, text="Scheduler: STOPPED", style="Bad.TLabel")
         self.scheduler_status_label.pack(side=tk.LEFT, padx=10)
 
     def setup_settings_tab(self):
-        """Setup the Settings tab (scrollable)"""
-        outer = ttk.Frame(self.settings_tab, padding="0")
-        outer.pack(fill=tk.BOTH, expand=True)
+        f = self.make_scrollable(self.settings_tab)
+        f.configure(padding=10)
+        f.columnconfigure(1, weight=1)
 
-        canvas = tk.Canvas(outer, highlightthickness=0)
-        vscroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        main_frame = ttk.Frame(canvas)
-
-        main_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=main_frame, anchor="nw")
-        canvas.configure(yscrollcommand=vscroll.set)
-
-        canvas.pack(side="left", fill="both", expand=True)
-        vscroll.pack(side="right", fill="y")
-
-        def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel)
-
-        main_frame.columnconfigure(1, weight=1)
-
-        ttk.Label(main_frame, text="Scripts Directory:").grid(row=0, column=0, sticky=tk.W, pady=5, padx=5)
+        ttk.Label(f, text="Scripts Directory:").grid(row=0, column=0, sticky=tk.W, pady=5, padx=5)
         self.scripts_dir_var = tk.StringVar(value=str(self.script_dir))
-        scripts_entry = ttk.Entry(main_frame, textvariable=self.scripts_dir_var, width=70)
-        scripts_entry.grid(row=0, column=1, sticky=tk.W+tk.E, pady=5, padx=5)
-        scripts_entry.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Button(main_frame, text="Browse", command=self.browse_scripts_dir).grid(row=0, column=2, padx=5)
+        entry = ttk.Entry(f, textvariable=self.scripts_dir_var)
+        entry.grid(row=0, column=1, sticky=tk.EW, pady=5, padx=5)
+        entry.bind("<KeyRelease>", lambda e: self.apply_scripts_dir(show_error=False))
+        entry.bind("<FocusOut>", lambda e: self.apply_scripts_dir(show_error=True))
+        ttk.Button(f, text="Browse", command=self.browse_scripts_dir).grid(row=0, column=2, padx=5)
+        self.scripts_dir_status = ttk.Label(f, text="", style="Muted.TLabel")
+        self.scripts_dir_status.grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=5)
 
-        ttk.Separator(main_frame, orient='horizontal').grid(row=1, column=0, columnspan=3, sticky=tk.W+tk.E, pady=10)
+        dl = ttk.LabelFrame(f, text="Downloads", padding=10)
+        dl.grid(row=2, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        ttk.Label(dl, text="Cookies from browser:").grid(row=0, column=0, sticky=tk.W)
+        cb = ttk.Combobox(dl, textvariable=self.browser_var, values=BROWSERS, state="readonly", width=12)
+        cb.grid(row=0, column=1, sticky=tk.W, padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.schedule_save_settings())
 
-        darkmode_frame = ttk.LabelFrame(main_frame, text="Appearance", padding="10")
-        darkmode_frame.grid(row=2, column=0, columnspan=3, sticky=tk.W+tk.E, pady=5, padx=5)
-        ttk.Checkbutton(darkmode_frame, text="Dark Mode", variable=self.dark_mode, command=self.toggle_dark_mode).pack(anchor=tk.W, pady=5)
+        ap = ttk.LabelFrame(f, text="Appearance", padding=10)
+        ap.grid(row=3, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        ttk.Checkbutton(ap, text="Dark mode", variable=self.dark_mode, command=self.toggle_dark_mode).pack(anchor=tk.W)
 
-        tray_frame = ttk.LabelFrame(main_frame, text="System Tray", padding="10")
-        tray_frame.grid(row=3, column=0, columnspan=3, sticky=tk.W+tk.E, pady=5, padx=5)
+        tr = ttk.LabelFrame(f, text="System Tray", padding=10)
+        tr.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        cb_tray = ttk.Checkbutton(tr, text="Minimize to tray on close",
+                                  variable=self.tray_var, command=self.toggle_tray)
+        cb_tray.pack(anchor=tk.W, pady=2)
+        if not PYSTRAY_AVAILABLE:
+            cb_tray.state(["disabled"])
+            ttk.Label(tr, text="Not available: pip install pystray pillow", style="Muted.TLabel").pack(anchor=tk.W, pady=2)
 
-        if PYSTRAY_AVAILABLE:
-            ttk.Label(tray_frame, text="✓ System tray support enabled", foreground="green").pack(anchor=tk.W, pady=2)
-            ttk.Label(tray_frame, text="  • Close window (X) minimizes to tray").pack(anchor=tk.W, pady=2)
-            ttk.Label(tray_frame, text="  • Click tray icon and select 'Show' to restore").pack(anchor=tk.W, pady=2)
-            ttk.Label(tray_frame, text="  • Select 'Quit' from tray menu to exit completely").pack(anchor=tk.W, pady=2)
+        info = ttk.LabelFrame(f, text="Files", padding=10)
+        info.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        for line in (f"Settings: {self.settings_file}", f"Tasks: {self.tasks_file}"):
+            ttk.Label(info, text=line, wraplength=700, justify=tk.LEFT).pack(anchor=tk.W, pady=1)
+
+        about = ttk.LabelFrame(f, text="About", padding=10)
+        about.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        ttk.Label(about, justify=tk.LEFT, text=(
+            "Tak Playlist Downloader\n"
+            "github.com/we34ty/Tak-Playlist-Downloader")).pack(anchor=tk.W)
+
+    # ---------- running scripts ----------
+    def script_path(self, name):
+        return self.script_dir / f"{name}{self.script_ext}"
+
+    def base_command(self, name):
+        path = self.script_path(name)
+        if not path.exists():
+            return None, f"Script not found: {path}\n\nCheck the Scripts Directory in Settings."
+        common = self.script_dir / f"Tak-Common{self.script_ext}"
+        if not common.exists():
+            return None, f"Required helper not found: {common}"
+        if IS_WINDOWS:
+            return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)], None
+        return ["/bin/bash", str(path)], None
+
+    def popen(self, cmd):
+        kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                      text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=str(self.script_dir))
+        if IS_WINDOWS:
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         else:
-            ttk.Label(tray_frame, text="✗ System tray support not available", foreground="red").pack(anchor=tk.W, pady=2)
-            ttk.Label(tray_frame, text="  Install with: pip install pystray pillow", foreground="gray").pack(anchor=tk.W, pady=2)
-
-        info_frame = ttk.LabelFrame(main_frame, text="Configuration", padding="10")
-        info_frame.grid(row=4, column=0, columnspan=3, sticky=tk.W+tk.E, pady=5, padx=5)
-
-        ttk.Label(info_frame, text=f"Settings saved to: {self.settings_file}").pack(anchor=tk.W, pady=2)
-        ttk.Label(info_frame, text="Settings are automatically saved when you change any field").pack(anchor=tk.W, pady=2)
-        ttk.Label(info_frame, text=f"Scheduled tasks saved to: {self.tasks_file}").pack(anchor=tk.W, pady=2)
-
-        sys_frame = ttk.LabelFrame(main_frame, text="System Information", padding="10")
-        sys_frame.grid(row=5, column=0, columnspan=3, sticky=tk.W+tk.E, pady=5, padx=5)
-
-        ttk.Label(sys_frame, text=f"Operating System: {self.os_type}").pack(anchor=tk.W, pady=2)
-        ttk.Label(sys_frame, text=f"Script Extension: {self.script_ext}").pack(anchor=tk.W, pady=2)
-        ttk.Label(sys_frame, text=f"Python Version: {sys.version.split()[0]}").pack(anchor=tk.W, pady=2)
-
-        about_frame = ttk.LabelFrame(main_frame, text="About", padding="10")
-        about_frame.grid(row=6, column=0, columnspan=3, sticky=tk.W+tk.E, pady=5, padx=5)
-
-        about_text = """Tak Playlist Downloader
-A cross-platform graphical interface for downloading YouTube playlists.
-
-Features:
-- Download entire playlists as MP3/MP4
-- Archive recovery for deleted videos (via findyoutubevideo.thetechrobo.ca)
-- Retry failed downloads
-- Convert recovered files
-- Schedule multiple automatic downloads
-- Settings automatically saved
-- Dark mode support
-- System tray support
-- All logs stored in '.TakData' subfolder
-
-Scripts required in the same directory:
-- Download-Playlist.ps1/.sh
-- Retry-Failed.ps1/.sh
-- Move-Recovered.ps1/.sh"""
-
-        about_label = ttk.Label(about_frame, text=about_text, justify=tk.LEFT)
-        about_label.pack(anchor=tk.W, pady=5)
-
-        ttk.Frame(main_frame, height=20).grid(row=7, column=0)
-
-        # ========== Scheduler dialog helpers (needed by download tab) ==========
-    def add_current_to_scheduler(self):
-        """Add current download settings as a scheduled task"""
-        if not self.download_url.get().strip():
-            messagebox.showerror("Error", "Please enter a playlist URL first")
-            return
-        self.show_add_task_dialog(populate_from_current=True)
-
-    def show_add_task_dialog(self, populate_from_current=False, edit_task=None):
-        """Show dialog to add or edit a scheduled task"""
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Add Scheduled Task" if not edit_task else "Edit Scheduled Task")
-        dialog.geometry("550x650")
-        dialog.transient(self.root)
-        dialog.grab_set()
-
-        canvas = tk.Canvas(dialog)
-        scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=canvas.yview)
-        scrollable_frame = ttk.Frame(canvas)
-
-        scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel)
-
-        task_name = tk.StringVar()
-        playlist_url = tk.StringVar()
-        output_dir = tk.StringVar()
-        schedule_type = tk.StringVar(value="days")
-        interval = tk.StringVar(value="1")
-        enable_time_window = tk.BooleanVar(value=False)
-        start_hour = tk.StringVar(value="14")
-        start_minute = tk.StringVar(value="00")
-        end_hour = tk.StringVar(value="18")
-        end_minute = tk.StringVar(value="00")
-        enable_specific_time = tk.BooleanVar(value=False)
-        specific_hour = tk.StringVar(value="05")
-        specific_minute = tk.StringVar(value="00")
-        format_type = tk.StringVar(value="mp3")
-        quality = tk.StringVar(value="mid")
-        enable_archive = tk.BooleanVar(value=False)
-
-        if populate_from_current:
-            playlist_url.set(self.download_url.get().strip())
-            output_dir.set(self.download_output.get().strip())
-            format_type.set(self.download_format.get())
-            quality.set(self.download_quality.get())
-            enable_archive.set(self.download_archive.get())
-            task_name.set(self.generate_task_name())
-
-        if edit_task:
-            task_name.set(edit_task.name)
-            playlist_url.set(edit_task.playlist_url)
-            output_dir.set(edit_task.output_dir)
-            schedule_type.set(edit_task.schedule_type)
-            interval.set(str(edit_task.interval))
-            enable_time_window.set(edit_task.enable_time_window)
-            start_hour.set(edit_task.start_hour)
-            start_minute.set(edit_task.start_minute)
-            end_hour.set(edit_task.end_hour)
-            end_minute.set(edit_task.end_minute)
-            enable_specific_time.set(edit_task.enable_specific_time)
-            specific_hour.set(edit_task.specific_hour)
-            specific_minute.set(edit_task.specific_minute)
-            format_type.set(edit_task.format)
-            quality.set(edit_task.quality)
-            enable_archive.set(edit_task.enable_archive)
-
-        row = 0
-        ttk.Label(scrollable_frame, text="Task Name:").grid(row=row, column=0, sticky=tk.W, padx=10, pady=5)
-        ttk.Entry(scrollable_frame, textvariable=task_name, width=50).grid(row=row, column=1, sticky=tk.W+tk.E, padx=10, pady=5)
-        row += 1
-
-        ttk.Label(scrollable_frame, text="Playlist URL:").grid(row=row, column=0, sticky=tk.W, padx=10, pady=5)
-        ttk.Entry(scrollable_frame, textvariable=playlist_url, width=50).grid(row=row, column=1, sticky=tk.W+tk.E, padx=10, pady=5)
-        row += 1
-
-        ttk.Label(scrollable_frame, text="Output Directory:").grid(row=row, column=0, sticky=tk.W, padx=10, pady=5)
-        output_frame = ttk.Frame(scrollable_frame)
-        output_frame.grid(row=row, column=1, sticky=tk.W+tk.E, padx=10, pady=5)
-        ttk.Entry(output_frame, textvariable=output_dir).pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Button(output_frame, text="Browse", command=lambda: self.browse_folder_dialog(output_dir)).pack(side=tk.RIGHT, padx=5)
-        row += 1
-
-        schedule_frame = ttk.LabelFrame(scrollable_frame, text="Schedule Settings", padding="10")
-        schedule_frame.grid(row=row, column=0, columnspan=2, sticky=tk.W+tk.E, padx=10, pady=10)
-        row += 1
-
-        ttk.Label(schedule_frame, text="Schedule Type:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        ttk.Combobox(schedule_frame, textvariable=schedule_type,
-                     values=["minutes", "hours", "days", "weeks", "months"], width=10).grid(row=0, column=1, sticky=tk.W, pady=3)
-
-        ttk.Label(schedule_frame, text="Interval:").grid(row=0, column=2, sticky=tk.W, pady=3, padx=10)
-        ttk.Entry(schedule_frame, textvariable=interval, width=8).grid(row=0, column=3, sticky=tk.W, pady=3)
-
-        time_window_frame = ttk.LabelFrame(schedule_frame, text="Time Window (Optional)", padding="5")
-        time_window_frame.grid(row=1, column=0, columnspan=4, sticky=tk.W+tk.E, pady=10)
-        ttk.Checkbutton(time_window_frame, text="Enable Time Window", variable=enable_time_window).pack(anchor=tk.W)
-
-        time_frame = ttk.Frame(time_window_frame)
-        time_frame.pack(fill=tk.X, pady=5)
-        ttk.Label(time_frame, text="Start:").pack(side=tk.LEFT, padx=5)
-        ttk.Combobox(time_frame, textvariable=start_hour, values=[str(i).zfill(2) for i in range(24)], width=5).pack(side=tk.LEFT)
-        ttk.Label(time_frame, text=":").pack(side=tk.LEFT)
-        ttk.Combobox(time_frame, textvariable=start_minute, values=[str(i).zfill(2) for i in range(60)], width=5).pack(side=tk.LEFT)
-        ttk.Label(time_frame, text="  End:").pack(side=tk.LEFT, padx=5)
-        ttk.Combobox(time_frame, textvariable=end_hour, values=[str(i).zfill(2) for i in range(24)], width=5).pack(side=tk.LEFT)
-        ttk.Label(time_frame, text=":").pack(side=tk.LEFT)
-        ttk.Combobox(time_frame, textvariable=end_minute, values=[str(i).zfill(2) for i in range(60)], width=5).pack(side=tk.LEFT)
-
-        specific_frame = ttk.LabelFrame(schedule_frame, text="Specific Time (Optional)", padding="5")
-        specific_frame.grid(row=2, column=0, columnspan=4, sticky=tk.W+tk.E, pady=10)
-        ttk.Checkbutton(specific_frame, text="Run at Specific Time", variable=enable_specific_time).pack(anchor=tk.W)
-
-        specific_time_frame = ttk.Frame(specific_frame)
-        specific_time_frame.pack(fill=tk.X, pady=5)
-        ttk.Label(specific_time_frame, text="Time:").pack(side=tk.LEFT, padx=5)
-        ttk.Combobox(specific_time_frame, textvariable=specific_hour, values=[str(i).zfill(2) for i in range(24)], width=5).pack(side=tk.LEFT)
-        ttk.Label(specific_time_frame, text=":").pack(side=tk.LEFT)
-        ttk.Combobox(specific_time_frame, textvariable=specific_minute, values=[str(i).zfill(2) for i in range(60)], width=5).pack(side=tk.LEFT)
-
-        options_frame = ttk.LabelFrame(scrollable_frame, text="Download Options", padding="10")
-        options_frame.grid(row=row, column=0, columnspan=2, sticky=tk.W+tk.E, padx=10, pady=10)
-        row += 1
-
-        ttk.Label(options_frame, text="Format:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        ttk.Combobox(options_frame, textvariable=format_type,
-                     values=["mp3", "m4a", "opus", "flac", "wav", "mp4", "webm", "mkv"], width=10).grid(row=0, column=1, sticky=tk.W, pady=3)
-
-        ttk.Label(options_frame, text="Quality:").grid(row=0, column=2, sticky=tk.W, pady=3, padx=10)
-        ttk.Combobox(options_frame, textvariable=quality,
-                     values=["low", "mid", "high"], width=8).grid(row=0, column=3, sticky=tk.W, pady=3)
-
-        ttk.Checkbutton(options_frame, text="Enable Archive Recovery", variable=enable_archive).grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=5)
-
-        button_frame = ttk.Frame(scrollable_frame)
-        button_frame.grid(row=row, column=0, columnspan=2, sticky=tk.W+tk.E, padx=10, pady=15)
-        row += 1
-
-        def save_task():
-            if not task_name.get().strip():
-                messagebox.showerror("Error", "Task name is required")
-                return
-            if not playlist_url.get().strip():
-                messagebox.showerror("Error", "Playlist URL is required")
-                return
-            if not output_dir.get().strip():
-                messagebox.showerror("Error", "Output directory is required")
-                return
-            try:
-                interval_val = int(interval.get())
-                if interval_val <= 0:
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Error", "Interval must be a positive number")
-                return
-
-            if edit_task:
-                task_id = edit_task.id
-                if self.scheduler_running:
-                    self.stop_global_scheduler()
-            else:
-                task_id = str(uuid.uuid4())
-
-            task = ScheduledTask(
-                task_id=task_id,
-                name=task_name.get().strip(),
-                playlist_url=playlist_url.get().strip(),
-                output_dir=output_dir.get().strip(),
-                schedule_type=schedule_type.get(),
-                interval=interval_val,
-                enable_time_window=enable_time_window.get(),
-                start_hour=start_hour.get(),
-                start_minute=start_minute.get(),
-                end_hour=end_hour.get(),
-                end_minute=end_minute.get(),
-                enable_specific_time=enable_specific_time.get(),
-                specific_hour=specific_hour.get(),
-                specific_minute=specific_minute.get(),
-                format_type=format_type.get(),
-                quality=quality.get(),
-                enable_archive=enable_archive.get(),
-                enabled=True
-            )
-
-            self.tasks[task_id] = task
-            self.save_tasks()
-            self.update_task_list()
-            dialog.destroy()
-
-            if self.scheduler_running:
-                self.start_global_scheduler()
-
-        ttk.Button(button_frame, text="Save Task", command=save_task).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Cancel", command=dialog.destroy).pack(side=tk.LEFT, padx=5)
-
-        scrollable_frame.columnconfigure(1, weight=1)
-
-    def browse_folder_dialog(self, string_var):
-        """Browse folder for dialog"""
-        folder = filedialog.askdirectory(initialdir=self.current_browse_dir)
-        if folder:
-            string_var.set(folder)
-            self.current_browse_dir = folder
-
-    # ========== ARCHIVE (aggregator) helpers ==========
-    def query_archive_aggregator(self, video_id, timeout=45):
-        """
-        Query the findyoutubevideo.thetechrobo.ca aggregator API.
-        Returns a dict: {found, url, title, sources, verdict, raw_error}.
-        Uses urllib so `requests` is not required.
-        """
-        result = {
-            "found": False,
-            "url": None,
-            "title": "",
-            "sources": [],
-            "verdict": {},
-            "raw_error": None,
-        }
-        api_url = f"https://findyoutubevideo.thetechrobo.ca/api/v5/{video_id}"
-        try:
-            req = urllib.request.Request(
-                api_url,
-                headers={"User-Agent": "TakPlaylistDownloader/1.0 (+local)"}
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except Exception as e:
-            result["raw_error"] = str(e)
-            return result
-
-        verdict = data.get("verdict") or {}
-        result["verdict"] = verdict
-
-        if data.get("status") == "bad.id":
-            result["raw_error"] = "bad.id"
-            return result
-
-        if not verdict.get("video"):
-            return result
-
-        keys = data.get("keys") or []
-        for key in keys:
-            if not key.get("archived"):
-                continue
-            service_name = key.get("service", "unknown")
-            for avail in (key.get("available") or []):
-                url = avail.get("url")
-                if url:
-                    if result["url"] is None:
-                        result["url"] = url
-                    result["sources"].append(service_name)
-
-        if result["url"] is None:
-            return result
-
-        # Try to get title/uploader from whatever metadata the API returned
-        meta = data.get("metadata") or {}
-        if isinstance(meta, dict):
-            result["title"] = meta.get("title", "") or ""
-        result["found"] = True
-        return result
-
-    # ========== Wayback / Archive Check tab ==========
-    def get_video_ids_from_file(self, filename):
-        """Read video IDs from a log file in the .TakData folder"""
-        output_dir = self.wayback_output.get().strip()
-        if not output_dir:
-            messagebox.showerror("Error", "Please select a working directory")
-            return []
-
-        takdata_path = Path(output_dir) / self.tak_data_dir
-        file_path = takdata_path / filename
-
-        if not file_path.exists():
-            messagebox.showwarning("Not Found", f"File not found: {file_path}")
-            return []
-
-        try:
-            with open(file_path, 'r') as f:
-                video_ids = [line.strip() for line in f if line.strip()]
-            return video_ids
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to read file: {e}")
-            return []
-
-    def run_wayback_check(self):
-        """Run archive check using the aggregator API (in a background thread)."""
-        if self.wayback_source.get() == "failed":
-            filename = "failed_ids.txt"
-        else:
-            filename = "permanently_failed_ids.txt"
-
-        video_ids = self.get_video_ids_from_file(filename)
-        if not video_ids:
-            return
-
-        self.wayback_tree.delete(*self.wayback_tree.get_children())
-        self.wayback_results.delete(1.0, tk.END)
-
-        self.wayback_check_btn.config(state=tk.DISABLED)
-        self.wayback_progress.start(10)
-        self.wayback_running = True
-
-        def check_worker():
-            total = len(video_ids)
-            found_count = 0
-            not_found_count = 0
-
-            for i, video_id in enumerate(video_ids):
-                if not self.wayback_running:
-                    break
-
-                self.root.after(0, lambda vid=video_id, idx=i, t=total:
-                    self.wayback_results.insert(
-                        tk.END, f"[{idx+1}/{t}] Checking {vid} via aggregator...\n"))
-                self.root.after(0, lambda: self.wayback_results.see(tk.END))
-
-                info = self.query_archive_aggregator(video_id)
-
-                if info["found"]:
-                    url = info["url"]
-                    title = info["title"] or "(title not returned by API)"
-                    sources = ", ".join(info["sources"]) if info["sources"] else "unknown"
-
-                    self.root.after(0, lambda vid=video_id, t=title, u=url:
-                        self.wayback_tree.insert("", tk.END, values=("✓ Found", vid, t, u)))
-                    self.root.after(0, lambda vid=video_id, s=sources:
-                        self.wayback_results.insert(tk.END, f"    Found via: {s}\n"))
-                    found_count += 1
-                else:
-                    verdict = info["verdict"] or {}
-                    meta_only = bool(verdict.get("metaonly"))
-                    err = info.get("raw_error") or ""
-                    if meta_only:
-                        note = "Metadata only (no video file)"
-                    elif err:
-                        note = f"API error: {err}"
-                    else:
-                        note = "No archive has the video"
-
-                    search_url = f"https://web.archive.org/web/*/https://www.youtube.com/watch?v={video_id}"
-                    self.root.after(0, lambda vid=video_id, u=search_url, n=note:
-                        self.wayback_tree.insert("", tk.END, values=(f"✗ {n}", vid, "", u)))
-                    not_found_count += 1
-
-                self.root.after(0, lambda: self.wayback_results.see(tk.END))
-                time_module.sleep(1.0)
-
-            summary = (
-                f"\n===== SUMMARY =====\n"
-                f"Total checked: {total}\n"
-                f"Found in archive(s): {found_count}\n"
-                f"Not found: {not_found_count}\n\n"
-                f"Tip: Double-click any row to open its URL in your browser.\n"
-            )
-            self.root.after(0, lambda: self.wayback_results.insert(tk.END, summary))
-            self.root.after(0, lambda: self.wayback_results.see(tk.END))
-            self.root.after(0, lambda: self.wayback_check_btn.config(state=tk.NORMAL))
-            self.root.after(0, self.wayback_progress.stop)
-
-        threading.Thread(target=check_worker, daemon=True).start()
-
-    def stop_wayback_check(self):
-        """Stop the archive check"""
-        self.wayback_running = False
-        self.wayback_progress.stop()
-        self.wayback_check_btn.config(state=tk.NORMAL)
-
-    def copy_wayback_links(self):
-        """Copy all URLs from the treeview to clipboard"""
-        urls = []
-        for item in self.wayback_tree.get_children():
-            values = self.wayback_tree.item(item, "values")
-            if len(values) > 3 and values[3] and values[3] != "N/A":
-                urls.append(values[3])
-
-        if urls:
-            self.root.clipboard_clear()
-            self.root.clipboard_append("\n".join(urls))
-            messagebox.showinfo("Copied", f"Copied {len(urls)} URLs to clipboard")
-        else:
-            messagebox.showinfo("No URLs", "No URLs found to copy")
-
-    def open_wayback_url(self, event):
-        """Open the selected URL in browser on double-click"""
-        selection = self.wayback_tree.selection()
-        if not selection:
-            return
-
-        values = self.wayback_tree.item(selection[0], "values")
-        if len(values) > 3 and values[3] and values[3] != "N/A":
-            import webbrowser
-            webbrowser.open(values[3])
-
-    def setup_wayback_tab(self):
-        """Setup the Archive Check tab"""
-        main_frame = ttk.Frame(self.wayback_tab, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        main_frame.columnconfigure(1, weight=1)
-        main_frame.rowconfigure(5, weight=1)
-
-        ttk.Label(main_frame, text="Working Directory:").grid(row=0, column=0, sticky=tk.W, pady=3)
-        self.wayback_output = ttk.Entry(main_frame, width=70)
-        self.wayback_output.grid(row=0, column=1, sticky=tk.W+tk.E, pady=3)
-        self.wayback_output.bind('<KeyRelease>', lambda e: self.save_settings())
-        ttk.Button(main_frame, text="Browse", command=lambda: self.browse_folder(self.wayback_output)).grid(row=0, column=2, padx=3)
-        ttk.Button(main_frame, text="Use Current", command=lambda: self.set_current_path(self.wayback_output)).grid(row=0, column=3, padx=3)
-
-        source_frame = ttk.LabelFrame(main_frame, text="Video Source", padding="8")
-        source_frame.grid(row=1, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-
-        self.wayback_source = tk.StringVar(value="failed")
-        ttk.Radiobutton(source_frame, text="Failed Videos (failed_ids.txt)",
-                        variable=self.wayback_source, value="failed").pack(anchor=tk.W, pady=2)
-        ttk.Radiobutton(source_frame, text="Permanently Failed Videos (permanently_failed_ids.txt)",
-                        variable=self.wayback_source, value="permanent").pack(anchor=tk.W, pady=2)
-
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=2, column=0, columnspan=4, pady=8)
-
-        self.wayback_check_btn = ttk.Button(button_frame, text="Check Archives",
-                                            command=self.run_wayback_check)
-        self.wayback_check_btn.pack(side=tk.LEFT, padx=5)
-
-        ttk.Button(button_frame, text="Stop", command=self.stop_wayback_check).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Clear Results",
-                   command=lambda: self.wayback_results.delete(1.0, tk.END)).pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Copy All Links",
-                   command=self.copy_wayback_links).pack(side=tk.LEFT, padx=5)
-
-        self.wayback_progress = ttk.Progressbar(main_frame, mode='indeterminate')
-        self.wayback_progress.grid(row=3, column=0, columnspan=4, sticky=tk.W+tk.E, pady=3)
-
-        results_frame = ttk.LabelFrame(main_frame, text="Archive Results (via findyoutubevideo.thetechrobo.ca)",
-                                       padding="8")
-        results_frame.grid(row=5, column=0, columnspan=4, sticky=tk.W+tk.E+tk.N+tk.S, pady=5)
-        results_frame.columnconfigure(0, weight=1)
-        results_frame.rowconfigure(0, weight=1)
-
-        columns = ("status", "video_id", "title", "url")
-        self.wayback_tree = ttk.Treeview(results_frame, columns=columns, show="headings", height=15)
-
-        self.wayback_tree.heading("status", text="Status")
-        self.wayback_tree.heading("video_id", text="Video ID")
-        self.wayback_tree.heading("title", text="Title")
-        self.wayback_tree.heading("url", text="URL")
-
-        self.wayback_tree.column("status", width=160)
-        self.wayback_tree.column("video_id", width=110)
-        self.wayback_tree.column("title", width=350)
-        self.wayback_tree.column("url", width=420)
-
-        tree_scroll_y = ttk.Scrollbar(results_frame, orient="vertical", command=self.wayback_tree.yview)
-        tree_scroll_x = ttk.Scrollbar(results_frame, orient="horizontal", command=self.wayback_tree.xview)
-        self.wayback_tree.configure(yscrollcommand=tree_scroll_y.set, xscrollcommand=tree_scroll_x.set)
-
-        self.wayback_tree.grid(row=0, column=0, sticky=tk.W+tk.E+tk.N+tk.S)
-        tree_scroll_y.grid(row=0, column=1, sticky=tk.N+tk.S)
-        tree_scroll_x.grid(row=1, column=0, sticky=tk.W+tk.E)
-
-        self.wayback_tree.bind("<Double-1>", self.open_wayback_url)
-
-        self.wayback_results = scrolledtext.ScrolledText(main_frame, height=6, width=80)
-        self.wayback_results.grid(row=6, column=0, columnspan=4, sticky=tk.W+tk.E, pady=5)
-
-    # ========== Scheduler / task plumbing ==========
-    def browse_folder_dialog(self, string_var):
-        folder = filedialog.askdirectory(initialdir=self.current_browse_dir)
-        if folder:
-            string_var.set(folder)
-            self.current_browse_dir = folder
-
-    def generate_task_name(self):
-        url = self.download_url.get().strip()
-        if "list=" in url:
-            list_part = url.split("list=")[1].split("&")[0]
-            name = f"Playlist_{list_part[:16]}"
-        else:
-            name = f"Task_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        return name
-
-    def update_task_list(self):
-        self.task_listbox.delete(0, tk.END)
-        self.display_to_task_id = {}
-
-        if not hasattr(self, 'task_colors') or not self.task_colors:
-            self._setup_listbox_colors()
-
-        for idx, (task_id, task) in enumerate(self.tasks.items()):
-            if task.running:
-                status_text = "🟢 RUNNING"
-                color = self.task_colors.get("running", "green")
-            elif task.interrupted:
-                status_text = "🟡 INTERRUPTED"
-                color = self.task_colors.get("interrupted", "orange")
-            elif task.enabled:
-                status_text = "🔵 ENABLED"
-                color = self.task_colors.get("enabled", "black")
-            else:
-                status_text = "⚪ DISABLED"
-                color = self.task_colors.get("disabled", "gray")
-
-            name = task.name[:35]
-            display_text = f"[{status_text}] {name}"
-
-            self.task_listbox.insert(tk.END, display_text)
-            self.task_listbox.itemconfig(idx, fg=color)
-            self.display_to_task_id[idx] = task_id
-
-    def on_task_select(self, event):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task = self.tasks.get(task_id)
-        if not task:
-            return
-
-        self.details_text.delete(1.0, tk.END)
-        details = f"""Name: {task.name}
-Playlist URL: {task.playlist_url}
-Output Directory: {task.output_dir}
-Schedule: Every {task.interval} {task.schedule_type}
-"""
-        if task.enable_specific_time:
-            details += f"Specific Time: {task.specific_hour}:{task.specific_minute}\n"
-        if task.enable_time_window:
-            details += f"Time Window: {task.start_hour}:{task.start_minute} - {task.end_hour}:{task.end_minute}\n"
-        details += f"""Format: {task.format}
-Quality: {task.quality}
-Archive Recovery: {'Yes' if task.enable_archive else 'No'}
-Enabled: {'Yes' if task.enabled else 'No'}
-Last Run: {task.last_run if task.last_run else 'Never'}
-"""
-
-        if task.interrupted and task.remaining_downloads is not None:
-            details += f"\n⚠️ Last run was interrupted! {task.remaining_downloads} videos remaining.\n"
-            details += f"   Use 'Clear Interrupted' to resume, or 'Force Reset' to start fresh.\n"
-        elif task.running:
-            details += f"\n🟢 Currently running...\n"
-
-        self.details_text.insert(1.0, details)
-        self.enable_task_var.set(task.enabled)
-
-    def toggle_task_enabled(self):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task = self.tasks.get(task_id)
-        if task:
-            task.enabled = self.enable_task_var.get()
-            self.save_tasks()
-            self.update_task_list()
-
-            with self.scheduler_lock:
-                if self.scheduler_running:
-                    self._cancel_task_timers(task_id)
-                    if task.enabled:
-                        if task.enable_specific_time:
-                            self._schedule_specific_time_task(task)
-                        else:
-                            self._schedule_interval_task(task)
-
-            for i, (tid, t) in enumerate(self.tasks.items()):
-                if tid == task_id:
-                    self.task_listbox.selection_set(i)
-                    break
-
-    def delete_task(self):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task_name = self.tasks[task_id].name
-        if messagebox.askyesno("Confirm Delete", f"Delete task '{task_name}'?"):
-            self._cancel_task_timers(task_id)
-            del self.tasks[task_id]
-            self.save_tasks()
-            self.update_task_list()
-            self.details_text.delete(1.0, tk.END)
-
-            if self.scheduler_running:
-                self.stop_global_scheduler()
-                self.start_global_scheduler()
-
-    def run_task_now(self):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task = self.tasks.get(task_id)
-        if not task:
-            return
-
-        if task.running:
-            messagebox.showwarning("Task Running", f"'{task.name}' is already running!")
-            return
-
-        if messagebox.askyesno("Confirm Run", f"Run '{task.name}' now?\n\nThis will run immediately regardless of schedule.\nThe task will still run on its normal schedule afterward."):
-            self.add_task_log(task.id, f"MANUAL RUN: {task.name} - Running now (outside normal schedule)")
-            threading.Thread(target=self._execute_once, args=(task,), daemon=True).start()
-
-    def clear_interrupted_task(self):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task = self.tasks.get(task_id)
-        if not task:
-            return
-
-        if not task.interrupted and task.remaining_downloads is None:
-            messagebox.showinfo("No Interruption", f"'{task.name}' is not in an interrupted state.")
-            return
-
-        if messagebox.askyesno("Clear Interrupted",
-            f"Clear interrupted state for '{task.name}'?\n\n"
-            f"This will allow the task to RESUME from where it left off.\n"
-            f"Remaining downloads: {task.remaining_downloads if task.remaining_downloads else 'Unknown'}"):
-
-            task.interrupted = False
-            self.save_tasks()
-            self.update_task_list()
-            self.on_task_select(None)
-            self.add_task_log(task.id, f"CLEARED: {task.name} - Interrupted flag cleared, will resume on next run")
-
-            for i, (tid, t) in enumerate(self.tasks.items()):
-                if tid == task_id:
-                    self.task_listbox.selection_set(i)
-                    break
-
-    def force_reset_task(self):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task = self.tasks.get(task_id)
-        if not task:
-            return
-
-        result = messagebox.askyesno("⚠ FORCE RESET ⚠",
-            f"Are you sure you want to FORCE RESET '{task.name}'?\n\n"
-            f"This will:\n"
-            f"  • Clear interrupted flag\n"
-            f"  • Reset remaining downloads count\n"
-            f"  • Reset last completion time\n\n"
-            f"The task will start FRESH on its next scheduled run.\n"
-            f"Any partially downloaded files may be re-downloaded.",
-            icon='warning')
-
-        if result:
-            task.interrupted = False
-            task.remaining_downloads = None
-            task.last_completion_time = None
-            task.last_run = None
-            self.save_tasks()
-            self.update_task_list()
-            self.on_task_select(None)
-            self.add_task_log(task.id, f"RESET: {task.name} - Task completely reset, will start fresh")
-
-            for i, (tid, t) in enumerate(self.tasks.items()):
-                if tid == task_id:
-                    self.task_listbox.selection_set(i)
-                    break
-
-    def show_edit_task_dialog(self):
-        selection = self.task_listbox.curselection()
-        if not selection:
-            return
-
-        idx = selection[0]
-        task_id = self.display_to_task_id.get(idx)
-        if not task_id:
-            return
-
-        task = self.tasks.get(task_id)
-        if task:
-            self.show_add_task_dialog(edit_task=task)
-
-    def _cancel_task_timers(self, task_id):
-        if hasattr(self, 'scheduled_timers'):
-            remaining_timers = []
-            for timer in self.scheduled_timers:
-                if hasattr(timer, 'task_id') and timer.task_id == task_id:
-                    try:
-                        timer.cancel()
-                    except Exception:
-                        pass
-                else:
-                    remaining_timers.append(timer)
-            self.scheduled_timers = remaining_timers
-
-    def _schedule_specific_time_task(self, task):
-        now = datetime.now()
-        target_time = now.replace(hour=int(task.specific_hour), minute=int(task.specific_minute),
-                                  second=0, microsecond=0)
-        if target_time <= now:
-            target_time += timedelta(days=1)
-        delay_seconds = (target_time - now).total_seconds()
-
-        def run_and_reschedule():
-            if not self.scheduler_running:
-                return
-            self._execute_and_reschedule(task, is_specific=True)
-
-        timer = threading.Timer(delay_seconds, run_and_reschedule)
-        timer.daemon = True
-        timer.task_id = task.id
-        timer.start()
-
-        if not hasattr(self, 'scheduled_timers'):
-            self.scheduled_timers = []
-        self.scheduled_timers.append(timer)
-
-        self.add_task_log(task.id, f"SCHEDULED: {task.name} at {task.specific_hour}:{task.specific_minute} (in {int(delay_seconds/60)} minutes)")
-
-    def _schedule_interval_task(self, task):
-        now = datetime.now()
-        next_run = task.get_next_interval_run_time()
-
-        if next_run is None or next_run <= now:
-            self.add_task_log(task.id, f"STARTING: {task.name} - Running now")
-            threading.Thread(target=self._execute_and_reschedule, args=(task, False), daemon=True).start()
-            return
-
-        delay_seconds = (next_run - now).total_seconds()
-
-        def run_and_reschedule():
-            if not self.scheduler_running:
-                return
-            self._execute_and_reschedule(task, is_specific=False)
-
-        timer = threading.Timer(delay_seconds, run_and_reschedule)
-        timer.daemon = True
-        timer.task_id = task.id
-        timer.start()
-
-        if not hasattr(self, 'scheduled_timers'):
-            self.scheduled_timers = []
-        self.scheduled_timers.append(timer)
-
-        if delay_seconds < 60:
-            self.add_task_log(task.id, f"SCHEDULED: {task.name} every {task.interval} {task.schedule_type} (in {int(delay_seconds)} seconds)")
-        elif delay_seconds < 3600:
-            self.add_task_log(task.id, f"SCHEDULED: {task.name} every {task.interval} {task.schedule_type} (in {int(delay_seconds/60)} minutes)")
-        else:
-            self.add_task_log(task.id, f"SCHEDULED: {task.name} every {task.interval} {task.schedule_type} (in {int(delay_seconds/3600)} hours)")
-
-    def _execute_and_reschedule(self, task, is_specific):
-        if not self.scheduler_running:
-            return
-
-        with self.scheduler_lock:
-            if task.running:
-                self.add_task_log(task.id, f"SKIP: {task.name} - Already running")
-                return
-
-            if not self.is_within_time_window(task):
-                self.add_task_log(task.id, f"SKIP: {task.name} - Outside time window")
-                if is_specific:
-                    self._schedule_specific_time_task(task)
-                else:
-                    self._schedule_interval_task(task)
-                return
-
-        self.execute_task(task, is_specific)
-
-    def execute_task(self, task, is_specific):
-        task.running = True
-        task.last_start_time = datetime.now().isoformat()
-        self.root.after(0, self.update_task_list)
-
-        is_resume = task.interrupted and task.remaining_downloads is not None
-
-        if is_resume:
-            self.add_task_log(task.id, f"RESUME: {task.name}")
-            task.interrupted = False
-        else:
-            self.add_task_log(task.id, f"START: {task.name}")
-
-        self.save_tasks()
-
-        def run_task():
-            try:
-                cmd = self.build_task_command(task)
-                if not cmd:
-                    self.add_task_log(task.id, f"ERROR: {task.name} - Failed to build command")
-                    task.running = False
-                    self._schedule_next_after_completion(task, is_specific)
-                    self.root.after(0, self.update_task_list)
-                    return
-
-                process_flags = {}
-                if self.os_type == "Windows":
-                    process_flags['creationflags'] = subprocess.CREATE_NO_WINDOW
-
-                task.process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    universal_newlines=True,
-                    cwd=str(self.script_dir),
-                    **process_flags
-                )
-
-                for line in task.process.stdout:
-                    clean_line = strip_ansi_codes(line).strip()
-                    if clean_line:
-                        self.add_task_log(task.id, clean_line)
-
-                        progress_match = re.search(r'\[(\d+)/(\d+)\]', clean_line)
-                        if progress_match:
-                            current = int(progress_match.group(1))
-                            total = int(progress_match.group(2))
-                            task.remaining_downloads = total - current
-                            self.save_tasks()
-
-                return_code = task.process.wait()
-                task.process = None
-
-                if return_code == 0:
-                    task.last_completion_time = datetime.now().isoformat()
-                    task.remaining_downloads = None
-                    task.interrupted = False
-                    task.last_run = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    self.add_task_log(task.id, f"COMPLETE: {task.name}")
-                else:
-                    task.interrupted = True
-                    self.add_task_log(task.id, f"INTERRUPTED: {task.name} (exit code: {return_code})")
-
-                self.save_tasks()
-
-            except Exception as e:
-                task.interrupted = True
-                self.add_task_log(task.id, f"ERROR: {task.name} - {str(e)}")
-                self.save_tasks()
-            finally:
-                task.running = False
-                self._schedule_next_after_completion(task, is_specific)
-                self.root.after(0, self.update_task_list)
-
-        threading.Thread(target=run_task, daemon=True).start()
-
-    def _schedule_next_after_completion(self, task, is_specific):
-        if not self.scheduler_running or not task.enabled:
-            return
-
-        if is_specific:
-            self._schedule_specific_time_task(task)
-        else:
-            task.last_completion_time = datetime.now().isoformat()
-            self.save_tasks()
-            self._schedule_interval_task(task)
-
-    def _execute_once(self, task):
-        if task.running:
-            self.add_task_log(task.id, f"SKIP: {task.name} - Already running")
-            return
-
-        if not self.is_within_time_window(task):
-            self.add_task_log(task.id, f"SKIP: {task.name} - Outside time window")
-            return
-
-        self.add_task_log(task.id, f"MANUAL START: {task.name}")
-
-        def run():
-            try:
-                cmd = self.build_task_command(task)
-                if not cmd:
-                    self.add_task_log(task.id, f"ERROR: {task.name} - Failed to build command")
-                    return
-
-                process_flags = {}
-                if self.os_type == "Windows":
-                    process_flags['creationflags'] = subprocess.CREATE_NO_WINDOW
-
-                task.process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    universal_newlines=True,
-                    cwd=str(self.script_dir),
-                    **process_flags
-                )
-
-                for line in task.process.stdout:
-                    clean_line = strip_ansi_codes(line).strip()
-                    if clean_line:
-                        self.add_task_log(task.id, clean_line)
-
-                task.process.wait()
-                task.process = None
-                self.add_task_log(task.id, f"MANUAL COMPLETE: {task.name}")
-
-            except Exception as e:
-                self.add_task_log(task.id, f"MANUAL ERROR: {task.name} - {str(e)}")
-
-        threading.Thread(target=run, daemon=True).start()
-
-    def is_within_time_window(self, task):
-        if not task.enable_time_window:
-            return True
-
-        now = datetime.now()
-        current = now.time()
-        start = time(int(task.start_hour), int(task.start_minute))
-        end = time(int(task.end_hour), int(task.end_minute))
-
-        if start <= end:
-            return start <= current <= end
-        else:
-            return current >= start or current <= end
-
-    def build_task_command(self, task):
-        script_path = self.script_dir / f"Download-Playlist{self.script_ext}"
-        if not script_path.exists():
+            kwargs["start_new_session"] = True  # own process group so Stop can kill yt-dlp/ffmpeg too
+        return subprocess.Popen(cmd, **kwargs)
+
+    def validate_sleep(self, value):
+        value = value.strip() or "11"
+        if not value.isdigit():
+            messagebox.showerror("Invalid delay", "The delay must be a whole number of seconds (0 or more).")
             return None
+        return value
 
-        cmd = []
-        if self.os_type == "Windows":
-            cmd = ["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
+    def build_command(self, kind):
+        if kind == "download":
+            url = self.download_url.get().strip()
+            if not url:
+                messagebox.showerror("Error", "Playlist URL is required")
+                return None, None
+            if not re.match(r"^https?://", url):
+                messagebox.showerror("Error", "The playlist URL must start with http:// or https://")
+                return None, None
+            output = self.download_output.get().strip()
+            sleep = self.validate_sleep(self.download_sleep.get())
+            fmt, quality = self.download_format.get(), self.download_quality.get()
         else:
-            cmd = ["/bin/bash", str(script_path)]
-
-        cmd.extend(["-p", task.playlist_url])
-        cmd.extend(["-o", task.output_dir])
-        cmd.extend(["-t", str(11)])
-        cmd.extend(["-f", task.format])
-        cmd.extend(["-q", task.quality])
-
-        if task.enable_archive:
+            url = None
+            output = self.retry_output.get().strip()
+            sleep = self.validate_sleep(self.retry_sleep.get())
+            fmt, quality = self.retry_format.get(), self.retry_quality.get()
+        if sleep is None:
+            return None, None
+        if not output:
+            messagebox.showerror("Error", "Please choose a folder first")
+            return None, None
+        cmd, error = self.base_command("Download-Playlist" if kind == "download" else "Retry-Failed")
+        if error:
+            messagebox.showerror("Error", error)
+            return None, None
+        if url:
+            cmd += ["-p", url]
+        cmd += ["-o", output, "-t", sleep, "-f", fmt or "mp3", "-q", quality or "mid", "-b", self.browser_var.get()]
+        if kind == "download" and self.download_archive.get():
             cmd.append("-a")
+        return cmd, output
 
-        return cmd
+    def _widgets_for(self, kind):
+        if kind == "download":
+            return self.download_status, self.download_progress, self.download_progress_label, self.download_btn, self.download_stop_btn
+        return self.retry_status, self.retry_progress, self.retry_progress_label, self.retry_btn, self.retry_stop_btn
 
-    def add_task_log(self, task_id, message):
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        log_entry = f"[{timestamp}] {message}\n"
-
-        def _update():
-            self.task_logs.insert(tk.END, log_entry)
-            self.task_logs.see(tk.END)
-        self.root.after(0, _update)
-
-    def start_global_scheduler(self):
-        with self.scheduler_lock:
-            if self.scheduler_running:
-                self.stop_global_scheduler()
-
-            self.scheduler_running = True
-            self.scheduled_timers = []
-
-            for task_id, task in self.tasks.items():
-                if not task.enabled:
-                    continue
-
-                if task.running:
-                    self.add_task_log(task.id, f"TASK RUNNING: {task.name} - Already in progress")
-                    continue
-
-                if task.enable_specific_time:
-                    self._schedule_specific_time_task(task)
-                else:
-                    self._schedule_interval_task(task)
-
-        self.scheduler_status_label.config(text="Scheduler: RUNNING", foreground="green")
-        self.start_scheduler_btn.config(state=tk.DISABLED)
-        self.stop_scheduler_btn.config(state=tk.NORMAL)
-
-    def stop_global_scheduler(self):
-        with self.scheduler_lock:
-            self.scheduler_running = False
-
-            if hasattr(self, 'scheduled_timers'):
-                for timer in self.scheduled_timers:
-                    try:
-                        timer.cancel()
-                    except Exception:
-                        pass
-                self.scheduled_timers = []
-
-        self.scheduler_status_label.config(text="Scheduler: STOPPED", foreground="red")
-        self.start_scheduler_btn.config(state=tk.NORMAL)
-        self.stop_scheduler_btn.config(state=tk.DISABLED)
-
-    def check_and_start_scheduler(self):
-        enabled_tasks = [t for t in self.tasks.values() if t.enabled]
-        if enabled_tasks:
-            self.start_global_scheduler()
-
-    def start_task_processor(self):
-        self._task_processor_running = True
-        self._task_processor_thread = threading.Thread(target=self._process_task_queue, daemon=True)
-        self._task_processor_thread.start()
-
-    def _process_task_queue(self):
-        while self._task_processor_running:
-            try:
-                task_func = self.task_queue.get(timeout=1)
-                task_func()
-            except Exception:
-                pass
-
-    def toggle_dark_mode(self):
-        self.setup_styles()
-        self._setup_listbox_colors()
-        self.update_task_list()
-
-        for widget in [self.download_status, self.retry_status, self.move_status,
-                       self.details_text, self.task_logs, self.wayback_results]:
-            if widget:
-                current_text = widget.get(1.0, tk.END)
-                widget.delete(1.0, tk.END)
-                widget.insert(1.0, current_text)
-
+    def run_script(self, kind):
         self.save_settings()
-
-    def browse_scripts_dir(self):
-        folder = filedialog.askdirectory(initialdir=self.current_browse_dir)
-        if folder:
-            self.scripts_dir_var.set(folder)
-            self.script_dir = Path(folder)
-            self.current_browse_dir = folder
-            self.save_settings()
-
-    def browse_folder(self, entry_widget):
-        folder = filedialog.askdirectory(initialdir=self.current_browse_dir)
-        if folder:
-            entry_widget.delete(0, tk.END)
-            entry_widget.insert(0, folder)
-            self.current_browse_dir = folder
-            self.save_settings()
-
-    def set_current_path(self, entry_widget):
-        entry_widget.delete(0, tk.END)
-        entry_widget.insert(0, str(Path.cwd()))
-        self.current_browse_dir = str(Path.cwd())
-        self.save_settings()
-
-    def load_config_from_folder(self, folder_path):
-        if not folder_path:
-            messagebox.showwarning("No Folder", "Please select an output directory first.")
+        cmd, output = self.build_command(kind)
+        if not cmd:
             return
-
-        takdata_path = Path(folder_path) / self.tak_data_dir
-        config_file = takdata_path / "download_config.json"
-
-        if not config_file.exists():
-            messagebox.showwarning("Not Found",
-                f"No configuration found in:\n{takdata_path}\n\nRun Download-Playlist first to create it.")
+        owner = self.claim_dir(output, "Download" if kind == "download" else "Retry")
+        if owner:
+            messagebox.showwarning("Folder busy", f"'{output}' is already being processed by: {owner}.\n"
+                                                  "Wait for it to finish or stop it first.")
             return
+        status, bar, label, btn, stop_btn = self._widgets_for(kind)
+        btn.config(state=tk.DISABLED)
+        stop_btn.config(state=tk.NORMAL)
+        status.delete("1.0", tk.END)
+        bar.config(maximum=100, value=0)
+        label.config(text="Preparing...")
+        threading.Thread(target=self.execute_script, args=(kind, cmd, output), daemon=True).start()
 
+    def _append(self, widget, text):
+        # Keep scroll position if the user scrolled up to read
+        at_end = widget.yview()[1] >= 0.999
+        widget.insert(tk.END, text)
+        if int(widget.index("end-1c").split(".")[0]) > 5000:
+            widget.delete("1.0", "1000.0")
+        if at_end:
+            widget.see(tk.END)
+
+    def _set_progress(self, kind, current, total):
+        _, bar, label, _, _ = self._widgets_for(kind)
+        bar.config(maximum=max(total, 1), value=current)
+        pct = int(current * 100 / max(total, 1))
+        label.config(text=f"Video {current} of {total} ({pct}%)")
+
+    def _set_tool_progress(self, kind, name, pct, mb):
+        """Progress of a tool download (yt-dlp, ffmpeg, deno) before the playlist starts."""
+        _, bar, label, _, _ = self._widgets_for(kind)
+        if pct is not None:
+            bar.config(maximum=100, value=pct)
+            label.config(text=f"Downloading {name}: {pct}%")
+        else:
+            label.config(text=f"Downloading {name}: {mb} MB")
+
+    def _set_stage(self, kind, text):
+        _, bar, label, _, _ = self._widgets_for(kind)
+        bar.config(maximum=100, value=0)
+        label.config(text=text)
+
+    def _finish_script(self, kind, message):
+        status, bar, label, btn, stop_btn = self._widgets_for(kind)
+        self._append(status, message)
+        if "[SUCCESS]" in message:
+            bar.config(value=bar.cget("maximum"))
+            label.config(text="Finished")
+        else:
+            label.config(text="Stopped" if "[STOPPED]" in message else "Failed")
+        btn.config(state=tk.NORMAL)
+        stop_btn.config(state=tk.DISABLED)
+
+    def _handle_progress_line(self, kind, clean):
+        """Updates the bar for tool-download, stage and video-count lines. Returns False if the
+        line should be hidden from the log (intermediate tool-download percentages)."""
+        stripped = clean.strip()
+        m = TOOL_RE.match(stripped)
+        if m:
+            pct = int(m.group(2)) if m.group(2) else None
+            self.ui(self._set_tool_progress, kind, m.group(1), pct, m.group(3))
+            return pct == 100
+        m = STAGE_RE.match(stripped)
+        if m:
+            self.ui(self._set_stage, kind, m.group(1) + "...")
+            return True
+        m = PROGRESS_RE.search(stripped)
+        if m:
+            self.ui(self._set_progress, kind, int(m.group(1)), int(m.group(2)))
+        return True
+
+    def execute_script(self, kind, cmd, output):
+        status = self._widgets_for(kind)[0]
         try:
-            with open(config_file, 'r') as f:
-                config_data = json.load(f)
-
-            if "PlaylistUrl" in config_data:
-                self.download_url.delete(0, tk.END)
-                self.download_url.insert(0, config_data["PlaylistUrl"])
-            if "Format" in config_data:
-                format_val = config_data["Format"]
-                self.download_format.set(format_val)
-                self.retry_format.set(format_val)
-                self.move_format.set(format_val)
-            if "Quality" in config_data:
-                quality_val = config_data["Quality"]
-                self.download_quality.set(quality_val)
-                self.retry_quality.set(quality_val)
-                self.move_quality.set(quality_val)
-            if "SleepInterval" in config_data:
-                sleep_val = str(config_data["SleepInterval"])
-                self.download_sleep.delete(0, tk.END)
-                self.download_sleep.insert(0, sleep_val)
-                self.retry_sleep.delete(0, tk.END)
-                self.retry_sleep.insert(0, sleep_val)
-            if "EnableArchive" in config_data:
-                self.download_archive.set(config_data["EnableArchive"])
-
-            self.download_output.delete(0, tk.END)
-            self.download_output.insert(0, str(folder_path))
-            self.retry_output.delete(0, tk.END)
-            self.retry_output.insert(0, str(folder_path))
-            self.move_output.delete(0, tk.END)
-            self.move_output.insert(0, str(folder_path))
-
-            messagebox.showinfo("Success", f"Settings loaded from:\n{config_file}")
-            self.save_settings()
-
+            proc = self.popen(cmd)
+            self.processes[kind] = proc
+            for line in proc.stdout:
+                clean = strip_ansi_codes(line).replace("\r", "")
+                if self._handle_progress_line(kind, clean):
+                    self.ui(self._append, status, clean)
+            rc = proc.wait()
+            if getattr(proc, "_tak_stopped", False):
+                msg = "\n[STOPPED]\n"
+            elif rc == 0:
+                msg = "\n[SUCCESS] Done\n"
+            else:
+                msg = f"\n[ERROR] Exit code {rc}\n"
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to load config: {str(e)}")
+            msg = f"\n[ERROR] {e}\n"
+        finally:
+            self.processes.pop(kind, None)
+            self.release_dir(output)
+        self.ui(self._finish_script, kind, msg)
+
+    def stop_script(self, kind):
+        proc = self.processes.get(kind)
+        if proc and proc.poll() is None:
+            proc._tak_stopped = True
+            threading.Thread(target=kill_process_tree, args=(proc,), daemon=True).start()
+
+    # ---------- settings ----------
+    def schedule_save_settings(self):
+        if self._loading:
+            return
+        if self._settings_after_id:
+            self.root.after_cancel(self._settings_after_id)
+        self._settings_after_id = self.root.after(500, self.save_settings)
 
     def save_settings(self):
+        self._settings_after_id = None
+        if self._loading:
+            return False
         settings = {
-            "download": {
-                "url": self.download_url.get(),
-                "output": self.download_output.get(),
-                "sleep": self.download_sleep.get(),
-                "format": self.download_format.get(),
-                "quality": self.download_quality.get(),
-                "archive": self.download_archive.get()
-            },
-            "retry": {
-                "output": self.retry_output.get(),
-                "sleep": self.retry_sleep.get(),
-                "format": self.retry_format.get(),
-                "quality": self.retry_quality.get()
-            },
-            "move": {
-                "output": self.move_output.get(),
-                "format": self.move_format.get(),
-                "quality": self.move_quality.get()
-            },
+            "download": {"url": self.download_url.get(), "output": self.download_output.get(),
+                         "sleep": self.download_sleep.get(), "format": self.download_format.get(),
+                         "quality": self.download_quality.get(), "archive": self.download_archive.get()},
+            "retry": {"output": self.retry_output.get(), "sleep": self.retry_sleep.get(),
+                      "format": self.retry_format.get(), "quality": self.retry_quality.get()},
+            "wayback": {"output": self.wayback_output.get()},
             "scripts_dir": str(self.script_dir),
             "current_browse_dir": self.current_browse_dir,
             "dark_mode": self.dark_mode.get(),
-            "wayback": {
-                "output": self.wayback_output.get()
-            },
-            "last_saved": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            "tray": self.tray_var.get(),
+            "browser": self.browser_var.get(),
+            "last_saved": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
-
         try:
-            with open(self.settings_file, "w") as f:
-                json.dump(settings, f, indent=2)
+            tmp = self.settings_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+            os.replace(tmp, self.settings_file)
             return True
         except Exception as e:
             print(f"Failed to save settings: {e}")
             return False
 
-    def save_tasks(self):
-        tasks_data = [task.to_dict() for task in self.tasks.values()]
-        try:
-            with open(self.tasks_file, "w") as f:
-                json.dump(tasks_data, f, indent=2)
-            return True
-        except Exception as e:
-            print(f"Failed to save tasks: {e}")
-            return False
-
-    def load_tasks(self):
-        if not self.tasks_file.exists():
-            self.display_to_task_id = {}
-            return
-
-        try:
-            with open(self.tasks_file, "r") as f:
-                tasks_data = json.load(f)
-
-            self.tasks = {}
-            for data in tasks_data:
-                task = ScheduledTask.from_dict(data)
-                self.tasks[task.id] = task
-
-            self.display_to_task_id = {}
-            self.update_task_list()
-        except Exception as e:
-            print(f"Failed to load tasks: {e}")
-            self.display_to_task_id = {}
+    @staticmethod
+    def _set_entry(entry, value):
+        entry.delete(0, tk.END)
+        entry.insert(0, value or "")
 
     def load_settings(self):
-        if not self.settings_file.exists():
-            return False
+        s = {}
+        if self.settings_file.exists():
+            try:
+                s = json.loads(self.settings_file.read_text(encoding="utf-8"))
+            except Exception as e:
+                print(f"Failed to load settings: {e}")
+        d, r, w = s.get("download", {}), s.get("retry", {}), s.get("wayback", {})
+        self._set_entry(self.download_url, d.get("url", ""))
+        self._set_entry(self.download_output, d.get("output", ""))
+        self._set_entry(self.download_sleep, d.get("sleep", "") or "11")
+        self.download_format.set(d.get("format") if d.get("format") in FORMATS else "mp3")
+        self.download_quality.set(d.get("quality") if d.get("quality") in QUALITIES else "mid")
+        self.download_archive.set(bool(d.get("archive", False)))
+        self._set_entry(self.retry_output, r.get("output", ""))
+        self._set_entry(self.retry_sleep, r.get("sleep", "") or "11")
+        self.retry_format.set(r.get("format") if r.get("format") in FORMATS else "mp3")
+        self.retry_quality.set(r.get("quality") if r.get("quality") in QUALITIES else "mid")
+        self._set_entry(self.wayback_output, w.get("output", ""))
+        if s.get("browser") in BROWSERS:
+            self.browser_var.set(s["browser"])
+        saved_dir = s.get("scripts_dir", "")
+        if saved_dir and (Path(saved_dir) / f"Download-Playlist{self.script_ext}").exists():
+            self.script_dir = Path(saved_dir)
+        self.scripts_dir_var.set(str(self.script_dir))
+        self.apply_scripts_dir(show_error=False)
+        self.current_browse_dir = s.get("current_browse_dir", str(Path.cwd()))
+        self.dark_mode.set(bool(s.get("dark_mode", False)))
+        if "tray" in s:
+            self.tray_var.set(bool(s["tray"]) and PYSTRAY_AVAILABLE)
+        self.setup_styles()
 
-        try:
-            with open(self.settings_file, "r") as f:
-                settings = json.load(f)
-
-            d = settings.get("download", {})
-            self.download_url.insert(0, d.get("url", ""))
-            self.download_output.insert(0, d.get("output", ""))
-            self.download_sleep.insert(0, d.get("sleep", ""))
-            self.download_format.set(d.get("format", "mp3"))
-            self.download_quality.set(d.get("quality", "mid"))
-            self.download_archive.set(d.get("archive", False))
-
-            r = settings.get("retry", {})
-            self.retry_output.insert(0, r.get("output", ""))
-            self.retry_sleep.insert(0, r.get("sleep", ""))
-            self.retry_format.set(r.get("format", "mp3"))
-            self.retry_quality.set(r.get("quality", "mid"))
-
-            m = settings.get("move", {})
-            self.move_output.insert(0, m.get("output", ""))
-            self.move_format.set(m.get("format", "mp3"))
-            self.move_quality.set(m.get("quality", "mid"))
-
-            scripts_dir = settings.get("scripts_dir", "")
-            if scripts_dir and Path(scripts_dir).exists():
-                self.script_dir = Path(scripts_dir)
-                self.scripts_dir_var.set(str(self.script_dir))
-
-            self.current_browse_dir = settings.get("current_browse_dir", str(Path.cwd()))
-
-            dark_mode = settings.get("dark_mode", False)
-            self.dark_mode.set(dark_mode)
-            if dark_mode:
-                self.setup_styles()
-                self._setup_listbox_colors()
-                self.update_task_list()
-
-            w = settings.get("wayback", {})
-            self.wayback_output.insert(0, w.get("output", ""))
-
-            return True
-        except Exception as e:
-            print(f"Failed to load settings: {e}")
-            return False
-
-    def on_closing(self):
-        if self.tray_enabled:
-            self.minimize_to_tray()
+    def apply_scripts_dir(self, show_error=False):
+        path = Path(self.scripts_dir_var.get().strip() or ".")
+        if (path / f"Download-Playlist{self.script_ext}").exists():
+            self.script_dir = path
+            self.scripts_dir_status.config(text="Scripts found", style="Ok.TLabel")
+            self.schedule_save_settings()
         else:
-            self.quit_application()
+            self.scripts_dir_status.config(text=f"Download-Playlist{self.script_ext} not found in this folder",
+                                           style="Bad.TLabel")
 
-    def stop_current_download(self):
-        if hasattr(self, 'current_process') and self.current_process and self.current_process.poll() is None:
-            self.current_process.terminate()
-            self.update_status("Process terminated by user.\n")
+    def browse_scripts_dir(self):
+        folder = filedialog.askdirectory(initialdir=str(self.script_dir))
+        if folder:
+            self.scripts_dir_var.set(folder)
+            self.apply_scripts_dir(show_error=True)
 
-    def update_status(self, message, status_widget=None):
-        if status_widget is None:
-            status_widget = self.download_status
-        status_widget.insert(tk.END, message)
-        status_widget.see(tk.END)
-        self.root.update_idletasks()
+    def browse_folder(self, entry):
+        folder = filedialog.askdirectory(initialdir=entry.get() or self.current_browse_dir)
+        if folder:
+            self._set_entry(entry, os.path.normpath(folder))
+            self.current_browse_dir = folder
+            self.schedule_save_settings()
 
-    def build_download_command(self):
-        script_path = self.script_dir / f"Download-Playlist{self.script_ext}"
-        if not script_path.exists():
-            messagebox.showerror("Error", f"Script not found: {script_path}")
-            return None
+    def browse_folder_dialog(self, string_var, parent=None):
+        folder = filedialog.askdirectory(initialdir=string_var.get() or self.current_browse_dir, parent=parent)
+        if folder:
+            string_var.set(os.path.normpath(folder))
+            self.current_browse_dir = folder
 
-        cmd = []
-        if self.os_type == "Windows":
-            cmd = ["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
-        else:
-            cmd = ["/bin/bash", str(script_path)]
+    def set_current_path(self, entry):
+        self._set_entry(entry, str(Path.cwd()))
+        self.current_browse_dir = str(Path.cwd())
+        self.schedule_save_settings()
 
-        url = self.download_url.get().strip()
-        if not url:
-            messagebox.showerror("Error", "Playlist URL is required")
-            return None
-
-        cmd.extend(["-p", url])
-
-        output = self.download_output.get().strip()
-        if output:
-            cmd.extend(["-o", output])
-
-        sleep = self.download_sleep.get().strip()
-        if sleep:
-            cmd.extend(["-t", sleep])
-
-        format_val = self.download_format.get().strip()
-        if format_val and format_val != "mp3":
-            cmd.extend(["-f", format_val])
-
-        quality = self.download_quality.get().strip()
-        if quality and quality != "mid":
-            cmd.extend(["-q", quality])
-
-        if self.download_archive.get():
-            cmd.append("-a")
-
-        return cmd
-
-    def build_retry_command(self):
-        script_path = self.script_dir / f"Retry-Failed{self.script_ext}"
-        if not script_path.exists():
-            messagebox.showerror("Error", f"Script not found: {script_path}")
-            return None
-
-        cmd = []
-        if self.os_type == "Windows":
-            cmd = ["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
-        else:
-            cmd = ["/bin/bash", str(script_path)]
-
-        output = self.retry_output.get().strip()
-        if output:
-            cmd.extend(["-o", output])
-
-        sleep = self.retry_sleep.get().strip()
-        if sleep:
-            cmd.extend(["-t", sleep])
-
-        format_val = self.retry_format.get().strip()
-        if format_val and format_val != "mp3":
-            cmd.extend(["-f", format_val])
-
-        quality = self.retry_quality.get().strip()
-        if quality and quality != "mid":
-            cmd.extend(["-q", quality])
-
-        return cmd
-
-    def build_move_command(self):
-        script_path = self.script_dir / f"Move-Recovered{self.script_ext}"
-        if not script_path.exists():
-            messagebox.showerror("Error", f"Script not found: {script_path}")
-            return None
-
-        cmd = []
-        if self.os_type == "Windows":
-            cmd = ["powershell.exe", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
-        else:
-            cmd = ["/bin/bash", str(script_path)]
-
-        output = self.move_output.get().strip()
-        if output:
-            cmd.extend(["-o", output])
-
-        format_val = self.move_format.get().strip()
-        if format_val and format_val != "mp3":
-            cmd.extend(["-f", format_val])
-
-        quality = self.move_quality.get().strip()
-        if quality and quality != "mid":
-            cmd.extend(["-q", quality])
-
-        return cmd
-
-    def run_script(self, script_type):
-        self.save_settings()
-
-        if script_type == "download":
-            cmd = self.build_download_command()
-            status_widget = self.download_status
-            progress_bar = self.download_progress
-            btn = self.download_btn
-        elif script_type == "retry":
-            cmd = self.build_retry_command()
-            status_widget = self.retry_status
-            progress_bar = self.retry_progress
-            btn = self.retry_btn
-        else:
-            cmd = self.build_move_command()
-            status_widget = self.move_status
-            progress_bar = self.move_progress
-            btn = self.move_btn
-
-        if not cmd:
+    def load_config_from_folder(self, folder):
+        if not folder.strip():
+            messagebox.showwarning("No Folder", "Please choose a folder first.")
             return
-
-        btn.config(state=tk.DISABLED)
-        progress_bar.start(10)
-        status_widget.delete(1.0, tk.END)
-
-        self.current_process = None
-        thread = threading.Thread(target=self.execute_script, args=(cmd, status_widget, progress_bar, btn))
-        thread.daemon = True
-        thread.start()
-
-    def execute_script(self, cmd, status_widget, progress_bar, btn):
+        config_file = Path(folder) / self.tak_data_dir / "download_config.json"
+        if not config_file.exists():
+            messagebox.showwarning("Not Found", f"No saved settings in:\n{config_file.parent}\n\nRun a download first.")
+            return
         try:
-            env = os.environ.copy()
-
-            process_flags = {}
-            if self.os_type == "Windows":
-                process_flags['creationflags'] = subprocess.CREATE_NO_WINDOW
-
-            self.current_process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                universal_newlines=True,
-                env=env,
-                cwd=str(self.script_dir),
-                **process_flags
-            )
-
-            for line in self.current_process.stdout:
-                clean_line = strip_ansi_codes(line)
-                status_widget.insert(tk.END, clean_line)
-                status_widget.see(tk.END)
-                self.root.update_idletasks()
-
-            return_code = self.current_process.wait()
-
-            if return_code == 0:
-                status_widget.insert(tk.END, "\n[SUCCESS] Process completed successfully.\n")
-            else:
-                status_widget.insert(tk.END, f"\n[ERROR] Process exited with code {return_code}\n")
-
+            cfg = json.loads(config_file.read_text(encoding="utf-8-sig"))
         except Exception as e:
-            status_widget.insert(tk.END, f"\n[ERROR] {str(e)}\n")
+            messagebox.showerror("Error", f"Failed to load settings: {e}")
+            return
+        if cfg.get("PlaylistUrl"):
+            self._set_entry(self.download_url, cfg["PlaylistUrl"])
+        if cfg.get("Format") in FORMATS:
+            self.download_format.set(cfg["Format"]); self.retry_format.set(cfg["Format"])
+        if cfg.get("Quality") in QUALITIES:
+            self.download_quality.set(cfg["Quality"]); self.retry_quality.set(cfg["Quality"])
+        if cfg.get("SleepInterval") is not None:
+            self._set_entry(self.download_sleep, str(cfg["SleepInterval"]))
+            self._set_entry(self.retry_sleep, str(cfg["SleepInterval"]))
+        if "EnableArchive" in cfg:
+            self.download_archive.set(bool(cfg["EnableArchive"]))
+        if cfg.get("Browser") in BROWSERS:
+            self.browser_var.set(cfg["Browser"])
+        for entry in (self.download_output, self.retry_output, self.wayback_output):
+            self._set_entry(entry, folder)
+        self.save_settings()
+        messagebox.showinfo("Loaded", f"Settings loaded from:\n{config_file}")
+
+    # ---------- Archive Check tab ----------
+    def query_archive_aggregator(self, video_id, timeout=45):
+        result = {"found": False, "urls": [], "title": "", "sources": [], "verdict": {}, "error": None}
+        try:
+            req = urllib.request.Request(f"https://findyoutubevideo.thetechrobo.ca/api/v5/{video_id}",
+                                         headers={"User-Agent": "TakPlaylistDownloader/1.1"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            result["error"] = str(e)
+            return result
+        result["verdict"] = data.get("verdict") or {}
+        if data.get("status") == "bad.id":
+            result["error"] = "invalid video id"
+            return result
+        if not result["verdict"].get("video"):
+            return result
+        for key in data.get("keys") or []:
+            if not key.get("archived"):
+                continue
+            for avail in key.get("available") or []:
+                url = avail.get("url") or ""
+                if re.match(r"^https?://\S+$", url) and url not in result["urls"]:
+                    result["urls"].append(url)
+                    result["sources"].append(key.get("name") or key.get("service") or "unknown")
+        meta = data.get("metadata") or {}
+        if isinstance(meta, dict):
+            result["title"] = meta.get("title") or ""
+        result["found"] = bool(result["urls"])
+        return result
+
+    def get_video_ids_from_file(self, filename):
+        folder = self.wayback_output.get().strip()
+        if not folder:
+            messagebox.showerror("Error", "Please choose a folder first")
+            return []
+        path = Path(folder) / self.tak_data_dir / filename
+        if not path.exists():
+            messagebox.showwarning("Not Found", f"File not found:\n{path}")
+            return []
+        try:
+            ids = [l.strip() for l in path.read_text(encoding="utf-8-sig", errors="replace").splitlines() if l.strip()]
+            return list(dict.fromkeys(ids))
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to read file: {e}")
+            return []
+
+    def run_wayback_check(self):
+        filename = "failed_ids.txt" if self.wayback_source.get() == "failed" else "permanently_failed_ids.txt"
+        ids = self.get_video_ids_from_file(filename)
+        if not ids:
+            if ids == [] and (Path(self.wayback_output.get().strip() or ".") / self.tak_data_dir / filename).exists():
+                messagebox.showinfo("Nothing to check", f"{filename} is empty.")
+            return
+        self.clear_wayback()
+        self.wayback_generation += 1
+        gen = self.wayback_generation
+        self.wayback_running = True
+        self.wayback_check_btn.config(state=tk.DISABLED)
+        self.wayback_progress.config(maximum=len(ids), value=0)
+        threading.Thread(target=self._wayback_worker, args=(ids, gen), daemon=True).start()
+
+    def _wayback_worker(self, ids, gen):
+        found = missing = 0
+        total = len(ids)
+        for i, vid in enumerate(ids):
+            if not self.wayback_running or gen != self.wayback_generation:
+                break
+            self.ui(self._append, self.wayback_results, f"[{i + 1}/{total}] Checking {vid}...\n")
+            info = self.query_archive_aggregator(vid)
+            if info["found"]:
+                status = "FOUND"
+            elif info["verdict"].get("metaonly"):
+                status = "METAONLY"
+            elif info["error"]:
+                status = "ERROR"
+            else:
+                status = "NOTFOUND"
+            self.wayback_records.append({"id": vid, "status": status, "title": info["title"],
+                                         "urls": list(info["urls"]), "error": info["error"] or ""})
+            if info["found"]:
+                title = info["title"] or "(title not returned)"
+                row = ("Found", vid, title, info["urls"][0])
+                self.ui(lambda r=row: self.wayback_tree.insert("", tk.END, values=r))
+                self.ui(self._append, self.wayback_results, f"    Found via: {', '.join(dict.fromkeys(info['sources']))}\n")
+                found += 1
+            else:
+                if info["verdict"].get("metaonly"):
+                    note = "Metadata only"
+                elif info["error"]:
+                    note = "API error"
+                    self.ui(self._append, self.wayback_results, f"    Error: {info['error']}\n")
+                else:
+                    note = "Not archived"
+                url = f"https://web.archive.org/web/*/https://www.youtube.com/watch?v={vid}"
+                row = (note, vid, "", url)
+                self.ui(lambda r=row: self.wayback_tree.insert("", tk.END, values=r))
+                missing += 1
+            self.ui(self.wayback_progress.config, {"value": i + 1})
+            time_module.sleep(1.0)
+        if gen == self.wayback_generation:
+            self.ui(self._append, self.wayback_results,
+                    f"\nChecked: {found + missing} of {total}\nFound: {found}\nNot found: {missing}\n")
+            self.ui(self.wayback_check_btn.config, {"state": tk.NORMAL})
+            self.wayback_running = False
+
+    def stop_wayback_check(self):
+        self.wayback_running = False
+        self.wayback_generation += 1
+        self.wayback_check_btn.config(state=tk.NORMAL)
+
+    def clear_wayback(self):
+        self.wayback_records = []
+        self.wayback_tree.delete(*self.wayback_tree.get_children())
+        self.wayback_results.delete("1.0", tk.END)
+        self.wayback_progress.config(value=0)
+
+    def export_wayback_results(self):
+        records = list(self.wayback_records)
+        if not records:
+            messagebox.showinfo("Nothing to export", "Run 'Check Archives' first.")
+            return
+        folder = self.wayback_output.get().strip()
+        initial_dir = Path(folder) / self.tak_data_dir if folder and (Path(folder) / self.tak_data_dir).is_dir() else (folder or None)
+        path = filedialog.asksaveasfilename(title="Export archive check results", defaultextension=".txt",
+                                            initialdir=str(initial_dir) if initial_dir else None,
+                                            initialfile="archive_check_results.txt",
+                                            filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        counts = {k: sum(1 for r in records if r["status"] == k) for k in ("FOUND", "METAONLY", "NOTFOUND", "ERROR")}
+        lines = ["Tak Playlist Downloader - Archive Check",
+                 f"Date: {datetime.now():%Y-%m-%d %H:%M:%S}",
+                 f"Folder: {folder}",
+                 f"Checked: {len(records)}  Found: {counts['FOUND']}  Metadata only: {counts['METAONLY']}  "
+                 f"Not archived: {counts['NOTFOUND']}  Errors: {counts['ERROR']}",
+                 "", "STATUS\tVIDEO_ID\tTITLE\tURLS"]
+        for r in records:
+            urls = " ".join(r["urls"]) if r["urls"] else (f"error: {r['error']}" if r["error"] else "")
+            title = (r["title"] or "").replace("\t", " ").replace("\n", " ")
+            lines.append(f"{r['status']}\t{r['id']}\t{title}\t{urls}")
+        try:
+            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            messagebox.showinfo("Exported", f"Saved {len(records)} results to:\n{path}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not write the file: {e}")
+
+    def copy_wayback_links(self):
+        urls = [self.wayback_tree.item(i, "values")[3] for i in self.wayback_tree.get_children()
+                if self.wayback_tree.item(i, "values")[0] == "Found"]
+        if urls:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("\n".join(urls))
+            messagebox.showinfo("Copied", f"Copied {len(urls)} archive links to the clipboard")
+        else:
+            messagebox.showinfo("No Links", "No archived copies found to copy")
+
+    def open_wayback_url(self, event):
+        item = self.wayback_tree.identify_row(event.y)
+        if item:
+            values = self.wayback_tree.item(item, "values")
+            if len(values) > 3 and values[3]:
+                webbrowser.open(values[3])
+
+    # ---------- scheduler: task list ----------
+    def selected_task(self):
+        sel = self.task_listbox.curselection()
+        if not sel:
+            return None
+        return self.tasks.get(self.display_to_task_id.get(sel[0]))
+
+    def update_task_list(self):
+        if not hasattr(self, "task_listbox"):
+            return
+        selected = self.selected_task()
+        self.task_listbox.delete(0, tk.END)
+        self.display_to_task_id = {}
+        for idx, (task_id, task) in enumerate(self.tasks.items()):
+            if task.running:
+                status, color = "RUNNING", self.task_colors.get("running")
+            elif task.interrupted:
+                status, color = "INTERRUPTED", self.task_colors.get("interrupted")
+            elif task.enabled:
+                status, color = "ENABLED", self.task_colors.get("enabled")
+            else:
+                status, color = "DISABLED", self.task_colors.get("disabled")
+            name = task.name if len(task.name) <= 40 else task.name[:39] + "…"
+            self.task_listbox.insert(tk.END, f" {status:<12} {name}")
+            self.task_listbox.itemconfig(idx, fg=color, selectforeground=self.palette()["select_fg"])
+            self.display_to_task_id[idx] = task_id
+            if selected is task:
+                self.task_listbox.selection_set(idx)
+        if selected is not None:
+            self.show_task_details(selected)
+
+    def on_task_select(self, event=None):
+        task = self.selected_task()
+        if task:
+            self.show_task_details(task)
+
+    def show_task_details(self, task):
+        lines = [f"Name: {task.name}", f"Playlist URL: {task.playlist_url}", f"Output Directory: {task.output_dir}",
+                 f"Schedule: every {task.interval} {task.schedule_type}"]
+        if task.enable_specific_time:
+            lines.append(f"Specific time: {task.specific_hour}:{task.specific_minute}")
+        if task.enable_time_window:
+            lines.append(f"Time window: {task.start_hour}:{task.start_minute} - {task.end_hour}:{task.end_minute}")
+        lines += [f"Format: {task.format}   Quality: {task.quality}   Delay: {task.sleep}s",
+                  f"Archive recovery: {'Yes' if task.enable_archive else 'No'}",
+                  f"Enabled: {'Yes' if task.enabled else 'No'}",
+                  f"Last completed run: {task.last_run or 'Never'}"]
+        if self.scheduler_running and task.enabled and not task.running:
+            lines.append(f"Next run: {task.next_run_time().strftime('%Y-%m-%d %H:%M')}")
+        if task.running:
+            lines.append("\nCurrently running...")
+        elif task.interrupted:
+            rem = task.remaining_downloads if task.remaining_downloads is not None else "?"
+            lines.append(f"\nInterrupted ({rem} remaining)")
+        self.details_text.delete("1.0", tk.END)
+        self.details_text.insert("1.0", "\n".join(lines))
+        self.enable_task_var.set(task.enabled)
+
+    def add_task_log(self, task_id, message):
+        entry = f"[{datetime.now().strftime('%H:%M:%S')}] {message}\n"
+        self.ui(self._append, self.task_logs, entry)
+
+    def toggle_task_enabled(self):
+        task = self.selected_task()
+        if not task:
+            return
+        task.enabled = self.enable_task_var.get()
+        self.save_tasks(force=True)
+        with self.scheduler_lock:
+            self._cancel_task_timers(task.id)
+            if self.scheduler_running and task.enabled:
+                self._schedule_task(task)
+        self.update_task_list()
+
+    def delete_task(self):
+        task = self.selected_task()
+        if not task:
+            return
+        if task.running:
+            messagebox.showwarning("Task Running", f"'{task.name}' is running. Wait for it to finish first.")
+            return
+        if messagebox.askyesno("Confirm Delete", f"Delete task '{task.name}'?"):
+            with self.scheduler_lock:
+                self._cancel_task_timers(task.id)
+                del self.tasks[task.id]
+            self.save_tasks(force=True)
+            self.update_task_list()
+            self.details_text.delete("1.0", tk.END)
+
+    def run_task_now(self):
+        task = self.selected_task()
+        if not task:
+            return
+        if task.running:
+            messagebox.showwarning("Task Running", f"'{task.name}' is already running!")
+            return
+        if messagebox.askyesno("Run Now", f"Run '{task.name}' now?"):
+            self.add_task_log(task.id, f"MANUAL RUN: {task.name}")
+            self._start_task(task, manual=True)
+
+    def clear_interrupted_task(self):
+        task = self.selected_task()
+        if not task:
+            return
+        if not task.interrupted:
+            messagebox.showinfo("No Interruption", f"'{task.name}' is not in an interrupted state.")
+            return
+        task.interrupted = False
+        self.save_tasks(force=True)
+        self.add_task_log(task.id, f"CLEARED: {task.name} - will resume on the next run")
+        self.update_task_list()
+
+    def force_reset_task(self):
+        task = self.selected_task()
+        if not task or task.running:
+            return
+        if messagebox.askyesno("Force Reset", f"Reset '{task.name}'? It will run on the next scheduler check.",
+                               icon="warning"):
+            task.interrupted = False
+            task.remaining_downloads = None
+            task.last_completion_time = None
+            task.last_run = None
+            self.save_tasks(force=True)
+            with self.scheduler_lock:
+                self._cancel_task_timers(task.id)
+                if self.scheduler_running and task.enabled:
+                    self._schedule_task(task)
+            self.add_task_log(task.id, f"RESET: {task.name}")
+            self.update_task_list()
+
+    # ---------- scheduler: engine ----------
+    def _cancel_task_timers(self, task_id):
+        with self.scheduler_lock:
+            keep = []
+            for timer in self.scheduled_timers:
+                if timer.task_id == task_id:
+                    timer.cancel()
+                else:
+                    keep.append(timer)
+            self.scheduled_timers = keep
+
+    def _stop_timers(self):
+        with self.scheduler_lock:
+            for timer in self.scheduled_timers:
+                timer.cancel()
+            self.scheduled_timers = []
+
+    def _schedule_task(self, task, at=None):
+        """Arm a single timer for the task. Never runs anything synchronously."""
+        with self.scheduler_lock:
+            if not self.scheduler_running or not task.enabled:
+                return
+            self._cancel_task_timers(task.id)
+            now = datetime.now()
+            at = at or task.next_run_time(now)
+            delay = max(0.0, (at - now).total_seconds())
+            timer = threading.Timer(delay, self._on_timer, args=(task.id,))
+            timer.daemon = True
+            timer.task_id = task.id
+            self.scheduled_timers.append(timer)
+            timer.start()
+        if delay < 60:
+            when = f"in {int(delay)} s"
+        elif delay < 3600:
+            when = f"in {int(delay / 60)} min"
+        else:
+            when = at.strftime("at %Y-%m-%d %H:%M")
+        self.add_task_log(task.id, f"SCHEDULED: {task.name} {when}")
+
+    def _on_timer(self, task_id):
+        task = self.tasks.get(task_id)
+        if not task or not self.scheduler_running or not task.enabled:
+            return
+        if task.running:
+            self.add_task_log(task.id, f"SKIP: {task.name} - already running, checking again in 5 min")
+            self._schedule_task(task, at=datetime.now() + timedelta(minutes=5))
+            return
+        if not task.is_within_time_window():
+            # Wait for the window to open instead of re-checking in a tight loop
+            self.add_task_log(task.id, f"WAIT: {task.name} - outside time window")
+            self._schedule_task(task, at=task.next_window_start(datetime.now()))
+            return
+        self._start_task(task, manual=False)
+
+    def _start_task(self, task, manual):
+        with self.scheduler_lock:
+            if task.running:
+                return
+            owner = self.claim_dir(task.output_dir, f"task '{task.name}'")
+            if owner:
+                self.add_task_log(task.id, f"SKIP: {task.name} - folder busy ({owner}), checking again in 5 min")
+                if not manual:
+                    self._schedule_task(task, at=datetime.now() + timedelta(minutes=5))
+                return
+            task.running = True
+        task.last_start_time = datetime.now().isoformat()
+        if task.interrupted:
+            self.add_task_log(task.id, f"RESUME: {task.name}")
+            task.interrupted = False
+        else:
+            self.add_task_log(task.id, f"START: {task.name}")
+        self.save_tasks(force=True)
+        self.ui(self.update_task_list)
+        threading.Thread(target=self._run_task, args=(task, manual), daemon=True).start()
+
+    def build_task_command(self, task):
+        cmd, error = self.base_command("Download-Playlist")
+        if error:
+            return None, error
+        cmd += ["-p", task.playlist_url, "-o", task.output_dir, "-t", str(safe_int(task.sleep, 11)),
+                "-f", task.format, "-q", task.quality, "-b", self.browser_var.get()]
+        if task.enable_archive:
+            cmd.append("-a")
+        return cmd, None
+
+    def _run_task(self, task, manual):
+        success = False
+        try:
+            cmd, error = self.build_task_command(task)
+            if error:
+                self.add_task_log(task.id, f"ERROR: {task.name} - {error}")
+                task.interrupted = True
+                return
+            task.process = self.popen(cmd)
+            for line in task.process.stdout:
+                clean = strip_ansi_codes(line).strip()
+                if not clean:
+                    continue
+                tool = TOOL_RE.match(clean)
+                if tool and tool.group(2) != "100":
+                    continue  # keep tool-download percentages out of the task log
+                self.add_task_log(task.id, clean)
+                m = PROGRESS_RE.search(clean)
+                if m:
+                    task.remaining_downloads = int(m.group(2)) - int(m.group(1))
+                    self.save_tasks()  # throttled
+            rc = task.process.wait()
+            if rc == 0:
+                success = True
+                task.last_completion_time = datetime.now().isoformat()
+                task.last_run = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                task.remaining_downloads = None
+                task.interrupted = False
+                self.add_task_log(task.id, f"COMPLETE: {task.name}")
+            else:
+                task.interrupted = True
+                self.add_task_log(task.id, f"INTERRUPTED: {task.name} (exit code {rc})")
+        except Exception as e:
+            task.interrupted = True
+            self.add_task_log(task.id, f"ERROR: {task.name} - {e}")
         finally:
-            progress_bar.stop()
-            btn.config(state=tk.NORMAL)
-            self.current_process = None
+            task.process = None
+            task.running = False
+            self.release_dir(task.output_dir)
+            self.save_tasks(force=True)
+            if self.scheduler_running and task.enabled:
+                if success or manual:
+                    self._schedule_task(task)
+                else:
+                    # Failed scheduled run: try again in 30 minutes rather than waiting a full interval
+                    self._schedule_task(task, at=datetime.now() + timedelta(minutes=30))
+            self.ui(self.update_task_list)
+
+    def start_global_scheduler(self):
+        with self.scheduler_lock:
+            self._stop_timers()
+            self.scheduler_running = True
+            for task in self.tasks.values():
+                if task.enabled and not task.running:
+                    self._schedule_task(task)
+        self.scheduler_status_label.config(text="Scheduler: RUNNING", style="Ok.TLabel")
+        self.start_scheduler_btn.config(state=tk.DISABLED)
+        self.stop_scheduler_btn.config(state=tk.NORMAL)
+        self.update_task_list()
+
+    def stop_global_scheduler(self):
+        with self.scheduler_lock:
+            self.scheduler_running = False
+            self._stop_timers()
+        self.scheduler_status_label.config(text="Scheduler: STOPPED (running tasks finish)", style="Bad.TLabel")
+        self.start_scheduler_btn.config(state=tk.NORMAL)
+        self.stop_scheduler_btn.config(state=tk.DISABLED)
+        self.update_task_list()
+
+    def check_and_start_scheduler(self):
+        if any(t.enabled for t in self.tasks.values()):
+            self.start_global_scheduler()
+
+    def save_tasks(self, force=False):
+        now = time_module.monotonic()
+        if not force and now - self._last_task_save < 15:
+            return True
+        self._last_task_save = now
+        with self.tasks_file_lock:
+            try:
+                data = [t.to_dict() for t in list(self.tasks.values())]
+                tmp = self.tasks_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                os.replace(tmp, self.tasks_file)
+                return True
+            except Exception as e:
+                print(f"Failed to save tasks: {e}")
+                return False
+
+    def load_tasks(self):
+        self.tasks = {}
+        if self.tasks_file.exists():
+            try:
+                for d in json.loads(self.tasks_file.read_text(encoding="utf-8")):
+                    task = ScheduledTask.from_dict(d)
+                    self.tasks[task.id] = task
+            except Exception as e:
+                print(f"Failed to load tasks: {e}")
+        self.update_task_list()
+
+    # ---------- task dialog ----------
+    def add_current_to_scheduler(self):
+        if not self.download_url.get().strip():
+            messagebox.showerror("Error", "Please enter a playlist URL first")
+            return
+        self.show_add_task_dialog(populate_from_current=True)
+
+    def show_edit_task_dialog(self):
+        task = self.selected_task()
+        if task:
+            self.show_add_task_dialog(edit_task=task)
+
+    def generate_task_name(self):
+        m = re.search(r"list=([\w-]+)", self.download_url.get())
+        return f"Playlist_{m.group(1)[:16]}" if m else f"Task_{datetime.now():%Y%m%d_%H%M%S}"
+
+    def show_add_task_dialog(self, populate_from_current=False, edit_task=None):
+        if edit_task and edit_task.running:
+            messagebox.showwarning("Task Running", "This task is running. Edit it after it finishes.")
+            return
+        c = self.palette()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Edit Scheduled Task" if edit_task else "Add Scheduled Task")
+        dialog.configure(bg=c["bg"])
+        dialog.transient(self.root)
+        scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
+        w, h = int(560 * scale), min(int(640 * scale), self.root.winfo_screenheight() - 80)
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+        dialog.geometry(f"{w}x{h}+{x}+{y}")
+        dialog.minsize(int(460 * scale), int(360 * scale))
+
+        body = ttk.Frame(dialog)
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        frame = self.make_scrollable(body)
+        frame.configure(padding=10)
+        frame.columnconfigure(1, weight=1)
+
+        src = edit_task
+        v = {
+            "name": tk.StringVar(value=src.name if src else (self.generate_task_name() if populate_from_current else "")),
+            "url": tk.StringVar(value=src.playlist_url if src else (self.download_url.get().strip() if populate_from_current else "")),
+            "out": tk.StringVar(value=src.output_dir if src else (self.download_output.get().strip() if populate_from_current else "")),
+            "type": tk.StringVar(value=src.schedule_type if src else "days"),
+            "interval": tk.StringVar(value=str(src.interval) if src else "1"),
+            "window": tk.BooleanVar(value=src.enable_time_window if src else False),
+            "sh": tk.StringVar(value=src.start_hour if src else "14"), "sm": tk.StringVar(value=src.start_minute if src else "00"),
+            "eh": tk.StringVar(value=src.end_hour if src else "18"), "em": tk.StringVar(value=src.end_minute if src else "00"),
+            "specific": tk.BooleanVar(value=src.enable_specific_time if src else False),
+            "ph": tk.StringVar(value=src.specific_hour if src else "05"), "pm": tk.StringVar(value=src.specific_minute if src else "00"),
+            "format": tk.StringVar(value=src.format if src else (self.download_format.get() if populate_from_current else "mp3")),
+            "quality": tk.StringVar(value=src.quality if src else (self.download_quality.get() if populate_from_current else "mid")),
+            "archive": tk.BooleanVar(value=src.enable_archive if src else (self.download_archive.get() if populate_from_current else False)),
+            "sleep": tk.StringVar(value=str(src.sleep) if src else (self.download_sleep.get().strip() or "11")),
+        }
+
+        def row_entry(r, label, var):
+            ttk.Label(frame, text=label).grid(row=r, column=0, sticky=tk.W, padx=(0, 8), pady=4)
+            ttk.Entry(frame, textvariable=var).grid(row=r, column=1, sticky=tk.EW, pady=4)
+
+        row_entry(0, "Task Name:", v["name"])
+        row_entry(1, "Playlist URL:", v["url"])
+        ttk.Label(frame, text="Output Directory:").grid(row=2, column=0, sticky=tk.W, padx=(0, 8), pady=4)
+        of = ttk.Frame(frame)
+        of.grid(row=2, column=1, sticky=tk.EW, pady=4)
+        ttk.Entry(of, textvariable=v["out"]).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(of, text="Browse", command=lambda: self.browse_folder_dialog(v["out"], dialog)).pack(side=tk.RIGHT, padx=(5, 0))
+
+        hours = [f"{i:02d}" for i in range(24)]
+        minutes = [f"{i:02d}" for i in range(0, 60, 5)]
+
+        def time_picker(parent, hvar, mvar):
+            ttk.Combobox(parent, textvariable=hvar, values=hours, width=4, state="readonly").pack(side=tk.LEFT)
+            ttk.Label(parent, text=":").pack(side=tk.LEFT, padx=2)
+            ttk.Combobox(parent, textvariable=mvar, values=minutes, width=4).pack(side=tk.LEFT)
+
+        sf = ttk.LabelFrame(frame, text="Schedule", padding=10)
+        sf.grid(row=3, column=0, columnspan=2, sticky=tk.EW, pady=8)
+        ttk.Label(sf, text="Every").grid(row=0, column=0, sticky=tk.W)
+        ttk.Entry(sf, textvariable=v["interval"], width=6).grid(row=0, column=1, sticky=tk.W, padx=5)
+        ttk.Combobox(sf, textvariable=v["type"], values=SCHEDULE_TYPES, width=10, state="readonly").grid(row=0, column=2, sticky=tk.W)
+        ttk.Checkbutton(sf, text="Only run inside a time window", variable=v["window"]).grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=(8, 2))
+        tw = ttk.Frame(sf)
+        tw.grid(row=2, column=0, columnspan=3, sticky=tk.W, padx=20)
+        ttk.Label(tw, text="From").pack(side=tk.LEFT, padx=(0, 5))
+        time_picker(tw, v["sh"], v["sm"])
+        ttk.Label(tw, text="to").pack(side=tk.LEFT, padx=5)
+        time_picker(tw, v["eh"], v["em"])
+        ttk.Checkbutton(sf, text="Run at a specific time of day", variable=v["specific"]).grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(8, 2))
+        st = ttk.Frame(sf)
+        st.grid(row=4, column=0, columnspan=3, sticky=tk.W, padx=20)
+        ttk.Label(st, text="At").pack(side=tk.LEFT, padx=(0, 5))
+        time_picker(st, v["ph"], v["pm"])
+
+        opt = ttk.LabelFrame(frame, text="Download Options", padding=10)
+        opt.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=8)
+        ttk.Label(opt, text="Format:").grid(row=0, column=0, sticky=tk.W)
+        ttk.Combobox(opt, textvariable=v["format"], values=FORMATS, width=8, state="readonly").grid(row=0, column=1, sticky=tk.W, padx=(5, 15))
+        ttk.Label(opt, text="Quality:").grid(row=0, column=2, sticky=tk.W)
+        ttk.Combobox(opt, textvariable=v["quality"], values=QUALITIES, width=8, state="readonly").grid(row=0, column=3, sticky=tk.W, padx=5)
+        ttk.Label(opt, text="Delay (s):").grid(row=1, column=0, sticky=tk.W, pady=(6, 0))
+        ttk.Entry(opt, textvariable=v["sleep"], width=8).grid(row=1, column=1, sticky=tk.W, padx=(5, 15), pady=(6, 0))
+        ttk.Checkbutton(opt, text="Enable archive recovery", variable=v["archive"]).grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(6, 0))
+
+        def save_task():
+            name, url, out = v["name"].get().strip(), v["url"].get().strip(), v["out"].get().strip()
+            if not name or not url or not out:
+                messagebox.showerror("Error", "Task name, playlist URL and output directory are required", parent=dialog)
+                return
+            if not re.match(r"^https?://", url):
+                messagebox.showerror("Error", "The playlist URL must start with http:// or https://", parent=dialog)
+                return
+            interval = safe_int(v["interval"].get(), 0)
+            sleep = safe_int(v["sleep"].get(), -1)
+            if interval <= 0:
+                messagebox.showerror("Error", "Interval must be a positive whole number", parent=dialog)
+                return
+            if sleep < 0:
+                messagebox.showerror("Error", "Delay must be a whole number of seconds (0 or more)", parent=dialog)
+                return
+            for key in ("sm", "em", "pm"):
+                mm = safe_int(v[key].get(), -1)
+                if not 0 <= mm <= 59:
+                    messagebox.showerror("Error", "Minutes must be between 00 and 59", parent=dialog)
+                    return
+                v[key].set(f"{mm:02d}")
+            task_id = edit_task.id if edit_task else str(uuid.uuid4())
+            task = ScheduledTask(task_id, name, url, out, v["type"].get(), interval, v["window"].get(),
+                                 v["sh"].get(), v["sm"].get(), v["eh"].get(), v["em"].get(), v["specific"].get(),
+                                 v["ph"].get(), v["pm"].get(), v["format"].get(), v["quality"].get(),
+                                 v["archive"].get(), edit_task.enabled if edit_task else True, sleep)
+            if edit_task:
+                task.last_run = edit_task.last_run
+                task.last_completion_time = edit_task.last_completion_time
+                task.last_start_time = edit_task.last_start_time
+                task.remaining_downloads = edit_task.remaining_downloads
+                task.interrupted = edit_task.interrupted
+            with self.scheduler_lock:
+                self._cancel_task_timers(task_id)
+                self.tasks[task_id] = task
+                if self.scheduler_running and task.enabled:
+                    self._schedule_task(task)
+            self.save_tasks(force=True)
+            self.update_task_list()
+            dialog.destroy()
+
+        # Buttons live outside the scroll area so they are always visible
+        bf = ttk.Frame(dialog, padding=(10, 8))
+        bf.pack(side=tk.BOTTOM, fill=tk.X, before=body)
+        ttk.Button(bf, text="Cancel", command=dialog.destroy).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(bf, text="Save Task", command=save_task).pack(side=tk.RIGHT, padx=5)
+        dialog.bind("<Escape>", lambda e: dialog.destroy())
+        dialog.wait_visibility()
+        dialog.grab_set()
 
 
 def main():
     root = tk.Tk()
-    app = YouTubeDownloaderGUI(root)
+    YouTubeDownloaderGUI(root)
     root.mainloop()
 
 
