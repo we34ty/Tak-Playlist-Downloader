@@ -1,38 +1,29 @@
-# ========== ARGUMENT PARSING (MUST BE FIRST) ==========
+# ========== ARGUMENT PARSING ==========
 param(
 	[string]$p,
 	[string]$o,
 	[int]$t,
 	[string]$f,
 	[string]$q,
+	[string]$b,
 	[switch]$a,
 	[switch]$h
 )
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+$Browser = "firefox"
 
-# ========== CHECK AND INSTALL WINGET (Windows 10/11) ==========
+# ========== CHECK AND INSTALL WINGET ==========
 function Install-Winget {
     Write-Host "[!] Checking if winget is available..." -ForegroundColor Yellow
-    
-    # Check if winget is already available
     $wingetPath = Get-Command winget -ErrorAction SilentlyContinue
     if ($wingetPath) {
         Write-Host "[OK] winget found" -ForegroundColor Green
         return $true
     }
-    
-    # winget is part of App Installer on Windows 10/11
     Write-Host "[!] winget not found. Attempting to install App Installer..." -ForegroundColor Yellow
-    
-    # Check Windows version
-    $osInfo = Get-ComputerInfo -ErrorAction SilentlyContinue
     $buildNumber = [Environment]::OSVersion.Version.Build
-    
     if ($buildNumber -ge 18362) {
-        Write-Host "[!] Windows 10/11 detected. Installing App Installer from Microsoft Store..." -ForegroundColor Yellow
-        
-        # Try to install App Installer via Microsoft Store link
         $wingetUrl = "https://aka.ms/getwinget"
         try {
             Start-Process $wingetUrl -Wait -NoNewWindow
@@ -51,24 +42,15 @@ function Install-Winget {
     return $false
 }
 
-# ========== YT-DLP INSTALLATION WITH WINGET ==========
+# ========== YT-DLP INSTALLATION ==========
 if (-not (Test-Path (Join-Path $ScriptDir 'yt-dlp.exe'))) {
     Write-Host "[!] yt-dlp.exe not found. Attempting to install with winget..." -ForegroundColor Yellow
-    
-    # Ensure winget is available
     if (Install-Winget) {
         Write-Host "[!] Installing yt-dlp via winget..." -ForegroundColor Yellow
-        
-        # Try to install yt-dlp using winget
         $installResult = & winget install yt-dlp.yt-dlp --silent --accept-package-agreements --accept-source-agreements 2>&1
-        
         if ($LASTEXITCODE -eq 0) {
             Write-Host "[OK] yt-dlp installed successfully via winget" -ForegroundColor Green
-            
-            # Find where winget installed yt-dlp
-            $wingetPath = & winget list yt-dlp.yt-dlp --source winget | Select-String "yt-dlp"
             $ytDlpPath = & where.exe yt-dlp 2>$null | Select-Object -First 1
-            
             if ($ytDlpPath) {
                 Copy-Item $ytDlpPath -Destination (Join-Path $ScriptDir 'yt-dlp.exe') -Force
                 Write-Host "[OK] yt-dlp.exe copied to script directory" -ForegroundColor Green
@@ -77,14 +59,12 @@ if (-not (Test-Path (Join-Path $ScriptDir 'yt-dlp.exe'))) {
             Write-Host "[WARN] winget installation failed. Falling back to direct download..." -ForegroundColor Yellow
         }
     }
-    
-    # Fallback: Direct download if winget failed
     if (-not (Test-Path (Join-Path $ScriptDir 'yt-dlp.exe'))) {
-        Write-Host "[!] Downloading standalone yt-dlp.exe (with built-in JS runtime)..." -ForegroundColor Yellow
+        Write-Host "[!] Downloading standalone yt-dlp.exe..." -ForegroundColor Yellow
         $ytDlpUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
         try {
             Invoke-WebRequest -Uri $ytDlpUrl -OutFile (Join-Path $ScriptDir 'yt-dlp.exe') -UseBasicParsing
-            Write-Host "[OK] yt-dlp.exe downloaded successfully (standalone version with JS runtime)" -ForegroundColor Green
+            Write-Host "[OK] yt-dlp.exe downloaded successfully" -ForegroundColor Green
         } catch {
             Write-Host "ERROR: Failed to download yt-dlp.exe" -ForegroundColor Red
             exit 1
@@ -93,47 +73,32 @@ if (-not (Test-Path (Join-Path $ScriptDir 'yt-dlp.exe'))) {
 }
 $YtDlpExe = Join-Path $ScriptDir 'yt-dlp.exe'
 
-# ========== FFMPEG INSTALLATION WITH WINGET ==========
+# ========== FFMPEG INSTALLATION ==========
 $FfmpegExe = Join-Path $ScriptDir 'ffmpeg.exe'
 if (-not (Test-Path $FfmpegExe)) {
     Write-Host "[!] ffmpeg.exe not found. Attempting to install with winget..." -ForegroundColor Yellow
-    
     if (Install-Winget) {
-        Write-Host "[!] Installing ffmpeg via winget..." -ForegroundColor Yellow
-        
         $installResult = & winget install ffmpeg --silent --accept-package-agreements --accept-source-agreements 2>&1
-        
         if ($LASTEXITCODE -eq 0) {
             Write-Host "[OK] ffmpeg installed successfully via winget" -ForegroundColor Green
-            
-            # Find where winget installed ffmpeg
             $ffmpegPath = & where.exe ffmpeg 2>$null | Select-Object -First 1
             if ($ffmpegPath) {
                 Copy-Item $ffmpegPath -Destination $FfmpegExe -Force
                 Write-Host "[OK] ffmpeg.exe copied to script directory" -ForegroundColor Green
             }
-        } else {
-            Write-Host "[WARN] winget installation failed. Falling back to manual download..." -ForegroundColor Yellow
         }
     }
-    
-    # Fallback: Direct download if winget failed
     if (-not (Test-Path $FfmpegExe)) {
-        Write-Host "[!] ffmpeg.exe not found. Downloading latest static Windows build..." -ForegroundColor Yellow
+        Write-Host "[!] Downloading latest static Windows build..." -ForegroundColor Yellow
         $ffmpegZipUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
         $ffmpegZip = Join-Path $ScriptDir 'ffmpeg-release-essentials.zip'
         try {
             Invoke-WebRequest -Uri $ffmpegZipUrl -OutFile $ffmpegZip -UseBasicParsing
-            Write-Host "[OK] ffmpeg zip downloaded. Extracting..." -ForegroundColor Green
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [System.IO.Compression.ZipFile]::ExtractToDirectory($ffmpegZip, $ScriptDir)
             $ffmpegFound = Get-ChildItem -Path $ScriptDir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
             if ($ffmpegFound) {
                 Move-Item -Force $ffmpegFound.FullName $FfmpegExe
-                Write-Host "[OK] ffmpeg.exe extracted and moved." -ForegroundColor Green
-            } else {
-                Write-Host "ERROR: ffmpeg.exe not found after extraction." -ForegroundColor Red
-                exit 1
             }
             Remove-Item $ffmpegZip -Force
             Get-ChildItem -Path $ScriptDir -Directory | Where-Object { $_.Name -like 'ffmpeg-*' } | Remove-Item -Recurse -Force
@@ -148,44 +113,6 @@ if (-not (Test-Path $FfmpegExe)) {
     exit 1
 }
 
-# ========== DENO INSTALLATION (Fallback - direct download) ==========
-function Install-Deno {
-    Write-Host "[!] Deno not found. Installing Deno (JavaScript runtime for yt-dlp)..." -ForegroundColor Yellow
-    
-    $denoUrl = 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip'
-    $denoZip = Join-Path $ScriptDir 'deno.zip'
-    $denoExe = Join-Path $ScriptDir 'deno.exe'
-    
-    try {
-        Invoke-WebRequest -Uri $denoUrl -OutFile $denoZip -UseBasicParsing
-        Write-Host "[OK] Deno zip downloaded. Extracting..." -ForegroundColor Green
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($denoZip, $ScriptDir)
-        Remove-Item $denoZip -Force
-        Write-Host "[OK] Deno installed to: $denoExe" -ForegroundColor Green
-        
-        # Add deno to PATH for this session
-        $env:Path = "$ScriptDir;$env:Path"
-        
-        # Verify installation
-        & $denoExe --version
-        Write-Host "[OK] Deno is ready" -ForegroundColor Green
-    } catch {
-        Write-Host "[WARN] Deno installation failed. yt-dlp may still work but archive recovery might have issues." -ForegroundColor Yellow
-    }
-}
-
-# Check if Deno is available (for archive recovery)
-$denoExe = Join-Path $ScriptDir 'deno.exe'
-if (-not (Test-Path $denoExe)) {
-    $systemDeno = Get-Command deno -ErrorAction SilentlyContinue
-    if (-not $systemDeno) {
-        Install-Deno
-    } else {
-        Write-Host "[OK] Deno found in system PATH" -ForegroundColor Green
-    }
-}
-
 # ========== DEFAULT CONFIGURATION ==========
 $OutputDir = Get-Location
 $SleepInterval = 11
@@ -195,7 +122,6 @@ $PlaylistUrl = $null
 $EnableArchive = $false
 $TakDataDir = ".TakData"
 
-# ========== COLOR FUNCTIONS ========== 
 function Write-Red { Write-Host $args -ForegroundColor Red }
 function Write-Green { Write-Host $args -ForegroundColor Green }
 function Write-Yellow { Write-Host $args -ForegroundColor Yellow }
@@ -204,7 +130,7 @@ function Write-Cyan { Write-Host $args -ForegroundColor Cyan }
 function Write-Magenta { Write-Host $args -ForegroundColor Magenta }
 
 function Show-Help {
-	Write-Host "Usage: .\Download-Playlist.ps1 -p <PLAYLIST_URL> [-o <OUTPUT_DIR>] [-t <SECONDS>] [-f <FORMAT>] [-q <QUALITY>] [-a] [-h]" -ForegroundColor Cyan
+	Write-Host "Usage: .\Download-Playlist.ps1 -p <PLAYLIST_URL> [-o <OUTPUT_DIR>] [-t <SECONDS>] [-f <FORMAT>] [-q <QUALITY>] [-b <BROWSER>] [-a] [-h]" -ForegroundColor Cyan
 	Write-Host ""
 	Write-Host "Required:"
 	Write-Host "  -p <URL>        YouTube playlist URL"
@@ -214,16 +140,13 @@ function Show-Help {
 	Write-Host "  -t <SECONDS>    Sleep between downloads (default: 11, 0 = no delay)"
 	Write-Host "  -f <FORMAT>     Output format: mp3, m4a, opus, flac, mp4, webm, etc. (default: mp3)"
 	Write-Host "  -q <QUALITY>    Quality: low, mid, high (default: mid)"
-	Write-Host "                Audio: low(80k), mid(192k), high(320k)"
-	Write-Host "                Video: low(worst), mid(480p), high(best)"
+	Write-Host "  -b <BROWSER>    Browser for cookies: firefox, chrome, chromium, brave, edge, opera, vivaldi, safari, none (default: firefox)"
 	Write-Host "  -a              Enable archive recovery for deleted videos"
 	Write-Host "  -h             Show this help"
 	Write-Host ""
 	Write-Host "Note: Settings and logs are stored in '${TakDataDir}' subfolder"
-	Write-Host "Note: yt-dlp and ffmpeg are installed automatically via winget if available"
 }
 
-# ========== FUNCTION TO GET TAKDATA PATH ==========
 function Get-TakDataPath {
 	param([string]$outputDir)
 	$takDataPath = Join-Path $outputDir $TakDataDir
@@ -233,42 +156,39 @@ function Get-TakDataPath {
 	return $takDataPath
 }
 
-# ========== PARSE COMMAND LINE ARGUMENTS ==========
 $HAS_P = $PSBoundParameters.ContainsKey('p')
 $HAS_O = $PSBoundParameters.ContainsKey('o')
 $HAS_T = $PSBoundParameters.ContainsKey('t')
 $HAS_F = $PSBoundParameters.ContainsKey('f')
 $HAS_Q = $PSBoundParameters.ContainsKey('q')
+$HAS_B = $PSBoundParameters.ContainsKey('b')
 $HAS_A = $PSBoundParameters.ContainsKey('a')
+$HAS_H = $PSBoundParameters.ContainsKey('h')
+
+if ($HAS_H) { Show-Help; exit 0 }
 
 if ($HAS_P) { $PlaylistUrl = $p }
 if ($HAS_O) { $OutputDir = $o }
 if ($HAS_T) { $SleepInterval = $t }
 if ($HAS_F) { $Format = $f }
 if ($HAS_Q) { $Quality = $q }
+if ($HAS_B) { $Browser = $b }
 if ($HAS_A) { $EnableArchive = $a }
 
-# Normalize path
 $OutputDir = $OutputDir -replace '/', '\'
 
-# ========== IF -p WAS PROVIDED, USE IT AND SAVE CONFIG ==========
 if ($HAS_P) {
 	Write-Green "[INFO] Using provided playlist URL"
-	
-	# Create output directory if needed
 	if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
-	
-	# Get TakData directory path
 	$TakDataPath = Get-TakDataPath -outputDir $OutputDir
 	$ConfigFile = Join-Path $TakDataPath "download_config.json"
-	
-	# Save configuration
 	$config = @{
 		PlaylistUrl = $PlaylistUrl
 		OutputDir = $OutputDir
 		SleepInterval = $SleepInterval
 		Format = $Format
 		Quality = $Quality
+		Browser = $Browser
 		EnableArchive = $EnableArchive
 		LastUpdated = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
 	}
@@ -276,25 +196,23 @@ if ($HAS_P) {
 	Write-Blue "Configuration saved to: $ConfigFile"
 }
 else {
-	# Try to load saved configuration
 	$TakDataPath = Get-TakDataPath -outputDir $OutputDir
 	$ConfigFile = Join-Path $TakDataPath "download_config.json"
-	
 	if (Test-Path $ConfigFile) {
 		$savedConfig = Get-Content $ConfigFile -Raw | ConvertFrom-Json
 		Write-Green "[INFO] Found saved configuration from: $($savedConfig.LastUpdated)"
-		
 		$PlaylistUrl = $savedConfig.PlaylistUrl
 		if (-not $HAS_O) { $OutputDir = $savedConfig.OutputDir }
 		if (-not $HAS_T) { $SleepInterval = $savedConfig.SleepInterval }
 		if (-not $HAS_F) { $Format = $savedConfig.Format }
 		if (-not $HAS_Q) { $Quality = $savedConfig.Quality }
+		if (-not $HAS_B) { $Browser = $savedConfig.Browser }
 		if (-not $HAS_A) { $EnableArchive = $savedConfig.EnableArchive }
-		
 		Write-Green "[INFO] Using saved settings:"
 		Write-Host "  Playlist URL: $PlaylistUrl"
 		Write-Host "  Format: $Format"
 		Write-Host "  Quality: $Quality"
+		Write-Host "  Browser: $Browser"
 		Write-Host "  Delay: ${SleepInterval}s"
 		Write-Host "  Archive recovery: $(if ($EnableArchive) { 'ON' } else { 'OFF' })"
 		Write-Host ""
@@ -305,7 +223,6 @@ else {
 	}
 }
 
-# Validate required values
 if (-not $PlaylistUrl) {
 	Write-Red "ERROR: Playlist URL is required"
 	Show-Help
@@ -322,16 +239,12 @@ if ($SleepInterval -lt 0 -or ($SleepInterval -isnot [int])) {
 	exit 1
 }
 
-# Clean URL (remove tracking parameters)
 $PlaylistUrl = $PlaylistUrl -replace '&si=[^&]*', '' -replace '\?si=[^&]*', ''
 
-# ========== CREATE OUTPUT DIRECTORY ==========
 if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
-# ========== CHANGE TO OUTPUT DIRECTORY ==========
 Push-Location $OutputDir
 
-# ========== CREATE TAKDATA DIRECTORY AND SET LOG FILES ==========
 $TakDataPath = Get-TakDataPath -outputDir $OutputDir
 $DownloadedLog = Join-Path $TakDataPath "downloaded_ids.txt"
 $FailedLog = Join-Path $TakDataPath "failed_ids.txt"
@@ -348,7 +261,6 @@ if (-not (Test-Path $ArchiveDir)) { New-Item -ItemType Directory -Path $ArchiveD
 Write-Blue "TakData directory: $TakDataPath"
 Write-Blue "Log files stored in TakData subfolder"
 
-# ========== INTERNET CHECK ==========
 function Test-Internet {
 	try {
 		$null = Test-Connection -ComputerName 8.8.8.8 -Count 1 -Quiet -ErrorAction Stop
@@ -377,21 +289,15 @@ function Wait-ForInternet {
 	Start-Sleep -Seconds 5
 }
 
-# ========== HELPER FUNCTIONS ==========
 function Remove-FromFailedLog {
 	param([string]$video_id)
-	
 	if (-not (Test-Path $FailedLog)) { return }
-	
 	$content = Get-Content $FailedLog -ErrorAction SilentlyContinue
 	if (-not $content) { return }
-	
 	$newContent = $content | Where-Object { $_ -ne $video_id }
-	
 	if ($newContent -is [array]) {
 		$newContent = $newContent | Where-Object { $_ -ne "" }
 	}
-	
 	if ($newContent -and $newContent.Count -gt 0) {
 		$newContent | Set-Content $FailedLog -Force
 	} else {
@@ -399,7 +305,6 @@ function Remove-FromFailedLog {
 	}
 }
 
-# ========== FORMAT & QUALITY ==========
 $AudioFormats = 'mp3','m4a','aac','flac','wav','opus'
 $VideoFormats = 'mp4','webm','mkv','avi','mov'
 $FormatLower = $Format.ToLower()
@@ -437,115 +342,77 @@ switch ($FormatLower) {
 	}
 }
 
-# ========== ARCHIVE SEARCH FUNCTIONS ==========
-function Extract-Metadata {
-	param([string]$html)
-	
-	$title = ""
-	$author = ""
-	
-	if ($html -match '<title>(.*?)</title>') {
-		$title = $matches[1] -replace ' - YouTube', '' -replace ' - GhostArchive', ''
-	}
-	if (-not $title -and $html -match '<meta property="og:title" content="([^"]+)"') {
-		$title = $matches[1]
-	}
-	if (-not $title -and $html -match '"title":"([^"]+)"') {
-		$title = $matches[1] -replace '\\u0026', '&'
-	}
-	
-	if ($html -match '"ownerChannelName":"([^"]+)"') {
-		$author = $matches[1]
-	}
-	if (-not $author -and $html -match '"author":"([^"]+)"') {
-		$author = $matches[1]
-	}
-	if (-not $author -and $html -match '<link itemprop="name" content="([^"]+)"') {
-		$author = $matches[1]
-	}
-	
-	$title = $title -replace '^[\s-]+|[\s-]+$', ''
-	$author = $author -replace '^[\s-]+|[\s-]+$', ''
-	
-	return @{ Title = $title; Author = $author }
-}
-
+# ========== ARCHIVE SEARCH VIA AGGREGATOR API ==========
 function Search-Archive {
 	param([string]$video_id)
 	
-	Write-Blue "  -> Searching archives for $video_id..."
+	$apiUrl = "https://findyoutubevideo.thetechrobo.ca/api/v5/$video_id"
+	Write-Blue "  -> Querying archive aggregator for $video_id..."
 	
-	if (-not (Test-Path $ArchiveDir)) { New-Item -ItemType Directory -Path $ArchiveDir | Out-Null }
-	
-	# Try 1: GhostArchive
 	try {
-		$ghostUrl = "https://ghostarchive.org/varchive/youtube/$video_id"
-		$response = Invoke-WebRequest -Uri $ghostUrl -UseBasicParsing -TimeoutSec 15 -ErrorAction SilentlyContinue
-		if ($response.StatusCode -eq 200) {
-			Write-Blue "     Found on GhostArchive, downloading..."
-			$outputFile = Join-Path $ArchiveDir "%(uploader)s - %(title)s.%(ext)s"
-			& $YtDlpExe --no-warnings --no-playlist --output $outputFile $ghostUrl 2>$null
-			if ($LASTEXITCODE -eq 0) {
-				Write-Green "     Download successful from GhostArchive"
-				return $true
-			}
-		}
-	} catch { }
+		$response = Invoke-RestMethod -Uri $apiUrl -TimeoutSec 30 -ErrorAction SilentlyContinue
+	} catch {
+		Write-Red "     ✗ Failed to query aggregator API"
+		return $false
+	}
 	
-	# Try 2: Archive.org direct
-	try {
-		$archiveUrl = "https://archive.org/details/youtube-$video_id"
-		$response = Invoke-WebRequest -Uri $archiveUrl -UseBasicParsing -TimeoutSec 15 -ErrorAction SilentlyContinue
-		if ($response.StatusCode -eq 200) {
-			Write-Blue "     Found on Archive.org, downloading best format..."
-			$outputFile = Join-Path $ArchiveDir "%(uploader)s - %(title)s.%(ext)s"
-			& $YtDlpExe --no-warnings --no-playlist -f "bestvideo+bestaudio/best" --output $outputFile $archiveUrl 2>$null
-			if ($LASTEXITCODE -eq 0) {
-				Write-Green "     Download successful from Archive.org"
-				return $true
-			}
-		}
-	} catch { }
+	if ($null -eq $response) {
+		Write-Red "     ✗ No response from aggregator API"
+		return $false
+	}
 	
-	# Try 3: Wayback Machine
-	try {
-		$waybackApi = "https://archive.org/wayback/available?url=https://youtube.com/watch?v=$video_id"
-		$response = Invoke-WebRequest -Uri $waybackApi -UseBasicParsing -TimeoutSec 15 -ErrorAction SilentlyContinue
-		$content = $response.Content
-		
-		if ($content -match '"timestamp":"([0-9]+)"') {
-			$timestamp = $matches[1]
-			Write-Blue "     Found Wayback capture from $timestamp, attempting download..."
-			$embedUrl = "https://web.archive.org/web/${timestamp}if_/https://www.youtube.com/embed/$video_id"
-			$outputFile = Join-Path $ArchiveDir "%(uploader)s - %(title)s.%(ext)s"
-			& $YtDlpExe --no-warnings --no-playlist --output $outputFile $embedUrl 2>$null
-			if ($LASTEXITCODE -eq 0) {
-				Write-Green "     Download successful from Wayback Machine"
-				return $true
-			}
-		}
-	} catch { }
+	# Check for invalid ID status
+	if ($response.status -eq "bad.id") {
+		Write-Red "     ✗ Invalid video ID"
+		return $false
+	}
 	
-	# Try 4: Hobune.stream
-	try {
-		$hobuneUrl = "https://hobune.stream/yt/${video_id}.mp4"
-		$response = Invoke-WebRequest -Uri $hobuneUrl -Method Head -UseBasicParsing -TimeoutSec 10 -ErrorAction SilentlyContinue
-		if ($response.StatusCode -eq 200) {
-			Write-Blue "     Found on Hobune.stream, downloading..."
-			$outputFile = Join-Path $ArchiveDir "%(uploader)s - %(title)s.%(ext)s"
-			& $YtDlpExe --no-warnings --no-playlist --output $outputFile $hobuneUrl 2>$null
-			if ($LASTEXITCODE -eq 0) {
-				Write-Green "     Download successful from Hobune.stream"
-				return $true
-			}
-		}
-	} catch { }
+	# Check the verdict for a full video
+	$videoFound = $false
+	if ($response.verdict -and $response.verdict.video -eq $true) {
+		$videoFound = $true
+	}
 	
-	Write-Red "     Not found in any archive"
+	if (-not $videoFound) {
+		Write-Yellow "     ✗ No full video found in any archive"
+		return $false
+	}
+	
+	Write-Green "     ✓ Video found in archives!"
+	
+	# Extract the first available download URL
+	$downloadUrl = $null
+	if ($response.keys) {
+		foreach ($key in $response.keys) {
+			if ($key.archived -eq $true -and $key.available) {
+				foreach ($avail in $key.available) {
+					if ($avail.url) {
+						$downloadUrl = $avail.url
+						break
+					}
+				}
+			}
+			if ($downloadUrl) { break }
+		}
+	}
+	
+	if (-not $downloadUrl) {
+		Write-Red "     ✗ Found verdict but no direct download URL"
+		return $false
+	}
+	
+	Write-Blue "     → Downloading from archive..."
+	$outputFile = Join-Path $ArchiveDir "%(uploader)s - %(title)s.%(ext)s"
+	& $YtDlpExe --no-warnings --no-playlist --output $outputFile $downloadUrl 2>$null
+	if ($LASTEXITCODE -eq 0) {
+		Write-Green "     Download successful from archive"
+		return $true
+	}
+	
+	Write-Red "     ✗ Download from archive failed"
 	return $false
 }
 
-# ========== EXTRACT VIDEO IDS ==========
 Write-Green "========================================="
 Write-Green "Tak Playlist Downloader"
 Write-Green "========================================="
@@ -553,6 +420,7 @@ Write-Host "Output directory: $OutputDir"
 Write-Host "TakData directory: $TakDataPath"
 Write-Host "Format: $FormatLower ($DownloadType)"
 Write-Host "Quality: $Quality"
+Write-Host "Browser: $Browser"
 Write-Host "Delay: ${SleepInterval}s"
 Write-Host "Archive recovery: $(if ($EnableArchive) { 'ON' } else { 'OFF' })"
 Write-Host ""
@@ -561,10 +429,19 @@ if (-not (Test-Internet)) { Wait-ForInternet }
 
 Write-Blue "Fetching playlist..."
 Remove-Item $VideoIdsFile -ErrorAction SilentlyContinue
-& $YtDlpExe --cookies-from-browser firefox --flat-playlist --print "%(id)s" $PlaylistUrl | Set-Content $VideoIdsFile
-if (-not (Get-Content $VideoIdsFile | Where-Object { $_.Trim() })) {
-	& $YtDlpExe --cookies-from-browser firefox --extractor-args youtubetab:skip=authcheck --flat-playlist --print "%(id)s" $PlaylistUrl | Set-Content $VideoIdsFile
+
+if ($Browser -ne "none") {
+	& $YtDlpExe --cookies-from-browser $Browser --flat-playlist --print "%(id)s" $PlaylistUrl | Set-Content $VideoIdsFile
+	if (-not (Get-Content $VideoIdsFile | Where-Object { $_.Trim() })) {
+		& $YtDlpExe --cookies-from-browser $Browser --extractor-args youtubetab:skip=authcheck --flat-playlist --print "%(id)s" $PlaylistUrl | Set-Content $VideoIdsFile
+	}
+} else {
+	& $YtDlpExe --flat-playlist --print "%(id)s" $PlaylistUrl | Set-Content $VideoIdsFile
+	if (-not (Get-Content $VideoIdsFile | Where-Object { $_.Trim() })) {
+		& $YtDlpExe --extractor-args youtubetab:skip=authcheck --flat-playlist --print "%(id)s" $PlaylistUrl | Set-Content $VideoIdsFile
+	}
 }
+
 if (-not (Get-Content $VideoIdsFile | Where-Object { $_.Trim() })) {
 	Write-Red "ERROR: Could not extract video IDs"
 	Pop-Location
@@ -597,7 +474,6 @@ if ($EnableArchive) {
 }
 Write-Host ""
 
-# ========== DOWNLOAD LOOP ==========
 $Processed = 0
 $YoutubeSuccess = 0
 $ArchiveRecovered = 0
@@ -635,7 +511,9 @@ foreach ($video_id in $VideoIds) {
 	if (-not (Test-Internet)) { Wait-ForInternet }
 	
 	$args = @()
-	$args += '--cookies-from-browser'; $args += 'firefox'
+	if ($Browser -ne "none") {
+		$args += '--cookies-from-browser'; $args += $Browser
+	}
 	$args += '--extractor-args'; $args += 'youtubetab:skip=authcheck'
 	foreach ($part in $YtdlpArgs -split ' ') { if ($part) { $args += $part } }
 	$args += '--embed-thumbnail'
@@ -687,7 +565,6 @@ foreach ($video_id in $VideoIds) {
 	}
 }
 
-# ========== PROCESS RECOVERED FILES ==========
 if ($EnableArchive -and (Test-Path $ArchiveDir)) {
 	$recoveredFiles = Get-ChildItem -Path $ArchiveDir -File
 	if ($recoveredFiles.Count -gt 0) {
@@ -697,7 +574,6 @@ if ($EnableArchive -and (Test-Path $ArchiveDir)) {
 			$filename = $file.Name
 			$extension = $file.Extension.TrimStart('.').ToLower()
 			$nameWithoutExt = $file.BaseName
-			
 			if ($extension -eq $FormatLower) {
 				Move-Item -Path $file.FullName -Destination $OutputDir -Force
 				Write-Green "  Moved: $filename"
@@ -714,7 +590,6 @@ if ($EnableArchive -and (Test-Path $ArchiveDir)) {
 	}
 }
 
-# ========== SUMMARY ==========
 Write-Host ""
 Write-Green "========================================="
 Write-Green "COMPLETE!"
@@ -745,5 +620,4 @@ if ($EnableArchive) {
 	Write-Host "Run Retry-Failed.ps1 later to retry them"
 }
 
-# ========== RESTORE ORIGINAL LOCATION ==========
 Pop-Location
