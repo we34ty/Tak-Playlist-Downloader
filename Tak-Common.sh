@@ -403,37 +403,46 @@ stop_rate_limited() {
 }
 
 # ---------- archive aggregator ----------
-# archive_info ID -> sets AI_STATUS (found|notfound|metaonly|error), AI_URLS (newline list), AI_TITLE, AI_ERROR
+# archive_info ID -> sets AI_STATUS (found|onyoutube|metaonly|notfound|error), AI_LINKS, AI_ERROR
+# AI_LINKS: one "kind<TAB>source<TAB>url" line per usable copy, full videos first, then audio-only streams.
+# Metadata pages, thumbnails and video-only streams are ignored.
 archive_info() {
-    local id="$1" response
-    AI_STATUS=error; AI_URLS=""; AI_TITLE=""; AI_ERROR=""
+    local id="$1" response all
+    AI_STATUS=error; AI_LINKS=""; AI_ERROR=""
     response=$(curl -sfL --max-time 60 -A "$USER_AGENT" "https://findyoutubevideo.thetechrobo.ca/api/v5/${id}" 2>/dev/null)
     if [ -z "$response" ] || ! echo "$response" | jq -e . >/dev/null 2>&1; then
         AI_ERROR="aggregator unavailable"; return 0
     fi
-    AI_TITLE=$(echo "$response" | jq -r '.metadata.title? // empty' 2>/dev/null | tr '\t\n' '  ')
     if [ "$(echo "$response" | jq -r '.status // "ok"')" = "bad.id" ]; then AI_STATUS=notfound; AI_ERROR="invalid video id"; return 0; fi
-    if [ "$(echo "$response" | jq -r '.verdict.video // false')" != "true" ]; then
-        if [ "$(echo "$response" | jq -r '.verdict.metaonly // false')" = "true" ]; then AI_STATUS=metaonly; else AI_STATUS=notfound; fi
-        return 0
-    fi
-    # Only accept plain http(s) URLs from the third-party API
-    AI_URLS=$(echo "$response" | jq -r '.keys[]? | select(.archived == true) | .available[]? | .url // empty' \
-              | grep -E '^https?://[^[:space:]]+$' | awk '!seen[$0]++')
-    if [ -n "$AI_URLS" ]; then AI_STATUS=found; else AI_STATUS=notfound; fi
+    all=$(echo "$response" | jq -r '
+        .keys[]? | select(.archived == true and .classname != "YouTube") | .name as $n | .available[]?
+        | (if .contains.video == true then "video" elif .contains.standalone_audio == true then "audio" else "meta" end) as $k
+        | "\($k)\t\($n)\t\(.url // "")"' | awk -F'\t' '$3 ~ /^https?:\/\/[^[:space:]]+$/ && !seen[$3]++')
+    AI_LINKS=$( { echo "$all" | awk -F'\t' '$1 == "video"'; echo "$all" | awk -F'\t' '$1 == "audio"'; } | grep -v '^$')
+    if [ -n "$AI_LINKS" ]; then AI_STATUS=found
+    elif echo "$response" | jq -e '[.keys[]? | select(.classname == "YouTube" and .archived == true)] | length > 0' >/dev/null; then AI_STATUS=onyoutube
+    elif echo "$all" | grep -q . || [ "$(echo "$response" | jq -r '.verdict.metaonly // false')" = "true" ]; then AI_STATUS=metaonly
+    else AI_STATUS=notfound; fi
 }
 
-# archive_download ID STAGING_DIR -> returns 0 ok, 1 not found, 2 error
+# archive_download ID STAGING_DIR -> returns 0 ok, 1 not found, 2 error. Audio-only copies are used for audio formats only.
 archive_download() {
-    local id="$1" staging="$2" url host out
+    local id="$1" staging="$2" urls url host out
     info "  -> Searching archives..."
     archive_info "$id"
-    case "$AI_STATUS" in
-        error)    warn "     [!] Archive lookup failed"; return 2 ;;
-        metaonly) warn "     Metadata only"; return 1 ;;
-        notfound) warn "     Not archived"; return 1 ;;
-    esac
-    ok "     Found $(echo "$AI_URLS" | wc -l | tr -d ' ') copies"
+    if in_list "$FORMAT" "$AUDIO_FORMATS"; then urls=$(echo "$AI_LINKS" | cut -f3)
+    else urls=$(echo "$AI_LINKS" | awk -F'\t' '$1 == "video" { print $3 }'); fi
+    urls=$(echo "$urls" | grep -v '^$')
+    if [ -z "$urls" ]; then
+        case "$AI_STATUS" in
+            error)     warn "     [!] Archive lookup failed"; return 2 ;;
+            onyoutube) warn "     Still on YouTube, not archived"; return 2 ;;
+            found)     warn "     Only audio archived"; return 1 ;;
+            metaonly)  warn "     Metadata only"; return 1 ;;
+            *)         warn "     Not archived"; return 1 ;;
+        esac
+    fi
+    ok "     Found $(echo "$urls" | wc -l | tr -d ' ') copies"
     while IFS= read -r url <&4; do
         host=$(echo "$url" | awk -F/ '{print $3}')
         info "     -> Downloading from $host..."
@@ -441,7 +450,7 @@ archive_download() {
               -o "$staging/%(uploader,channel|Unknown)s - %(title|${id})s.%(ext)s" -- "$url" 2>&1 </dev/null)
         if [ $? -eq 0 ] && [ -n "$(staged_media "$staging" "")" ]; then return 0; fi
         warn "     [X] $(error_summary "$out")"
-    done 4<<< "$AI_URLS"
+    done 4<<< "$urls"
     return 2
 }
 

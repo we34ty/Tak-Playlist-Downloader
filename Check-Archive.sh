@@ -70,42 +70,38 @@ echo "Videos: $TOTAL"
 echo ""
 
 RESULTS=$(mktemp)
-FOUND=0; META=0; MISSING=0; ERRORS=0; I=0
+FOUND=0; META=0; MISSING=0; ONYT=0; ERRORS=0; I=0
 while IFS= read -r id <&3; do
     I=$((I + 1))
     echo "[$I/$TOTAL] $id"
     archive_info "$id"
-    title_part=""; [ -n "$AI_TITLE" ] && title_part=" - $AI_TITLE"
+    links=""
+    [ -n "$AI_LINKS" ] && links=$(echo "$AI_LINKS" | awk -F'\t' '{ printf "    %s (%s): %s\n", $1, $2, $3 }')
     case "$AI_STATUS" in
-        found)
-            FOUND=$((FOUND + 1))
-            ok "    FOUND ($(echo "$AI_URLS" | wc -l | tr -d ' ') copies)$title_part"
-            echo "$AI_URLS" | sed 's/^/      /'
-            urls=$(echo "$AI_URLS" | tr '\n' ' ' | sed 's/ $//') ;;
-        metaonly) META=$((META + 1)); warn "    METADATA ONLY$title_part"; urls="" ;;
-        error)    ERRORS=$((ERRORS + 1)); err "    ERROR: $AI_ERROR"; urls="error: $AI_ERROR" ;;
-        *)        MISSING=$((MISSING + 1)); echo "    not archived"; urls="" ;;
+        found)     FOUND=$((FOUND + 1)); ok "    Found ($(echo "$AI_LINKS" | wc -l | tr -d ' '))"
+                   echo "$links" | sed 's/^/  /'; label="FOUND" ;;
+        onyoutube) ONYT=$((ONYT + 1)); echo "    Still on YouTube"; label="STILL ON YOUTUBE" ;;
+        metaonly)  META=$((META + 1)); warn "    Metadata only"; label="METADATA ONLY" ;;
+        error)     ERRORS=$((ERRORS + 1)); err "    Error: $AI_ERROR"; label="ERROR ($AI_ERROR)" ;;
+        *)         MISSING=$((MISSING + 1)); echo "    Not archived"; label="NOT ARCHIVED" ;;
     esac
-    printf '%s\t%s\t%s\t%s\n' "$(echo "$AI_STATUS" | tr '[:lower:]' '[:upper:]')" "$id" "$AI_TITLE" "$urls" >> "$RESULTS"
+    echo "$id  $label" >> "$RESULTS"
+    [ -n "$links" ] && echo "$links" >> "$RESULTS"
     [ "$DELAY" -gt 0 ] && [ "$I" -lt "$TOTAL" ] && sleep "$DELAY"
 done 3< "$ID_LIST"
 
+SUMMARY="Checked: $TOTAL  Found: $FOUND  Still on YouTube: $ONYT  Metadata only: $META  Not archived: $MISSING  Errors: $ERRORS"
 echo ""
 ok "========================================="
-echo "Checked: $TOTAL"
-ok "Found: $FOUND"
-warn "Metadata only: $META"
-echo "Not archived: $MISSING"
-[ "$ERRORS" -gt 0 ] && err "Errors: $ERRORS"
+echo "$SUMMARY"
 
 if [ -n "$EXPORT" ]; then
     if {
         echo "Tak Playlist Downloader - Archive Check"
         echo "Date: $(date '+%Y-%m-%d %H:%M:%S')"
         echo "Folder: $OUTPUT_DIR"
-        echo "Checked: $TOTAL  Found: $FOUND  Metadata only: $META  Not archived: $MISSING  Errors: $ERRORS"
+        echo "$SUMMARY"
         echo ""
-        printf 'STATUS\tVIDEO_ID\tTITLE\tURLS\n'
         cat "$RESULTS"
     } > "$EXPORT"; then
         ok "Exported: $EXPORT"

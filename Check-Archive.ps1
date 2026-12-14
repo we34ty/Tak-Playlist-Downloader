@@ -65,37 +65,40 @@ Write-Host "Videos: $($ids.Count)"
 Write-Host ""
 
 $results = @()
-$found = 0; $meta = 0; $missing = 0; $errors = 0; $i = 0
+$found = 0; $meta = 0; $missing = 0; $onyt = 0; $errors = 0; $i = 0
 foreach ($id in $ids) {
     $i++
     Write-Host "[$i/$($ids.Count)] $id"
     $info = Get-ArchiveInfo -VideoId $id
-    $title = if ($info.Title) { $info.Title } else { '' }
     switch ($info.Status) {
-        'found'    { $found++;   Write-Green  "    FOUND ($($info.Urls.Count) copies)$(if ($title) { " - $title" })"; foreach ($u in $info.Urls) { Write-Host "      $u" } }
-        'metaonly' { $meta++;    Write-Yellow "    METADATA ONLY$(if ($title) { " - $title" })" }
-        'error'    { $errors++;  Write-Red    "    ERROR: $($info.Error)" }
-        default    { $missing++; Write-Host   "    not archived" }
+        'found' {
+            $found++
+            Write-Green "    Found ($($info.Links.Count))"
+            foreach ($l in $info.Links) { Write-Host "      $($l.Kind) ($($l.Source)): $($l.Url)" }
+        }
+        'onyoutube' { $onyt++;    Write-Host   "    Still on YouTube" }
+        'metaonly'  { $meta++;    Write-Yellow "    Metadata only" }
+        'error'     { $errors++;  Write-Red    "    Error: $($info.Error)" }
+        default     { $missing++; Write-Host   "    Not archived" }
     }
-    $results += [pscustomobject]@{ Id = $id; Status = $info.Status; Title = $title; Urls = $info.Urls; Error = $info.Error }
+    $results += [pscustomobject]@{ Id = $id; Status = $info.Status; Links = $info.Links; Error = $info.Error }
     if ($Delay -gt 0 -and $i -lt $ids.Count) { Start-Sleep -Seconds $Delay }
 }
 
+$summary = "Checked: $($ids.Count)  Found: $found  Still on YouTube: $onyt  Metadata only: $meta  Not archived: $missing  Errors: $errors"
 Write-Host ""
 Write-Green "========================================="
-Write-Host "Checked: $($ids.Count)"
-Write-Green "Found: $found"
-Write-Yellow "Metadata only: $meta"
-Write-Host "Not archived: $missing"
-if ($errors -gt 0) { Write-Red "Errors: $errors" }
+Write-Host $summary
 
 if ($ExportFile) {
+    $labels = @{ found = 'FOUND'; onyoutube = 'STILL ON YOUTUBE'; metaonly = 'METADATA ONLY'; notfound = 'NOT ARCHIVED'; error = 'ERROR' }
     $lines = @("Tak Playlist Downloader - Archive Check", "Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-               "Folder: $OutputDir", "Checked: $($ids.Count)  Found: $found  Metadata only: $meta  Not archived: $missing  Errors: $errors", "",
-               "STATUS`tVIDEO_ID`tTITLE`tURLS")
+               "Folder: $OutputDir", $summary, "")
     foreach ($r in $results) {
-        $urls = if ($r.Urls.Count -gt 0) { $r.Urls -join ' ' } elseif ($r.Error) { "error: $($r.Error)" } else { '' }
-        $lines += "$($r.Status.ToUpper())`t$($r.Id)`t$($r.Title)`t$urls"
+        $line = "$($r.Id)  $($labels[$r.Status])"
+        if ($r.Status -eq 'error' -and $r.Error) { $line += " ($($r.Error))" }
+        $lines += $line
+        foreach ($l in $r.Links) { $lines += "    $($l.Kind) ($($l.Source)): $($l.Url)" }
     }
     try {
         [System.IO.File]::WriteAllLines($ExportFile, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))

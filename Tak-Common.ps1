@@ -509,9 +509,11 @@ function Stop-RateLimited {
 # ---------- archive aggregator ----------
 
 function Get-ArchiveInfo {
-    # Returns @{ Status = 'found'|'notfound'|'metaonly'|'error'; Urls; Sources; Title; Error }
+    # Returns @{ Status = 'found'|'onyoutube'|'metaonly'|'notfound'|'error'; Links; Error }
+    # Links = full videos first, then audio-only streams: @{ Url; Kind = 'video'|'audio'; Source }
+    # Metadata pages, thumbnails and video-only streams are ignored.
     param([string]$VideoId)
-    $info = @{ Status = 'error'; Urls = @(); Sources = @(); Title = ''; Error = '' }
+    $info = @{ Status = 'error'; Links = @(); Error = '' }
     try {
         $response = Invoke-RestMethod -Uri "https://findyoutubevideo.thetechrobo.ca/api/v5/$VideoId" -TimeoutSec 60 -UserAgent $UserAgent
     } catch {
@@ -520,35 +522,46 @@ function Get-ArchiveInfo {
     }
     if ($null -eq $response) { $info.Error = 'empty response'; return $info }
     if ($response.status -eq 'bad.id') { $info.Status = 'notfound'; $info.Error = 'invalid video id'; return $info }
-    if ($response.metadata -and $response.metadata.title) { $info.Title = "$($response.metadata.title)" }
-    if (-not ($response.verdict -and $response.verdict.video -eq $true)) {
-        $info.Status = if ($response.verdict -and $response.verdict.metaonly -eq $true) { 'metaonly' } else { 'notfound' }
-        return $info
-    }
+
+    $video = @(); $audio = @(); $seen = @{}; $onYouTube = $false; $meta = $false
     foreach ($key in @($response.keys)) {
         if ($key.archived -ne $true) { continue }
-        foreach ($avail in @($key.available)) {
-            $u = "$($avail.url)"
-            if ($u -match '^https?://[^\s]+$' -and $info.Urls -notcontains $u) {
-                $info.Urls += $u
-                $info.Sources += "$($key.name)"
-            }
+        if ($key.classname -eq 'YouTube') { $onYouTube = $true; continue }
+        foreach ($link in @($key.available)) {
+            $u = "$($link.url)"
+            if ($u -notmatch '^https?://[^\s]+$' -or $seen.ContainsKey($u)) { continue }
+            $seen[$u] = $true
+            $c = $link.contains
+            if ($c -and $c.video -eq $true) { $video += [pscustomobject]@{ Url = $u; Kind = 'video'; Source = "$($key.name)" } }
+            elseif ($c -and $c.standalone_audio -eq $true) { $audio += [pscustomobject]@{ Url = $u; Kind = 'audio'; Source = "$($key.name)" } }
+            else { $meta = $true }
         }
     }
-    $info.Status = if ($info.Urls.Count -gt 0) { 'found' } else { 'notfound' }
+    $info.Links = @($video + $audio)
+    $info.Status = if ($info.Links.Count -gt 0) { 'found' }
+                   elseif ($onYouTube) { 'onyoutube' }
+                   elseif ($meta -or ($response.verdict -and $response.verdict.metaonly -eq $true)) { 'metaonly' }
+                   else { 'notfound' }
     return $info
 }
 
 function Search-Archive {
-    # Returns @{ Status = 'found'|'notfound'|'error'; Urls }
+    # Returns @{ Status = 'found'|'notfound'|'error'; Urls }. Audio-only copies are used for audio formats only.
     param([string]$VideoId)
     Write-Blue "  -> Searching archives..."
     $info = Get-ArchiveInfo -VideoId $VideoId
+    $audioOk = $AudioFormats -contains $Format
+    $links = @($info.Links | Where-Object { $_.Kind -eq 'video' -or $audioOk })
+    if ($links.Count -gt 0) {
+        Write-Green "     Found $($links.Count) copies"
+        return @{ Status = 'found'; Urls = @($links | ForEach-Object { $_.Url }) }
+    }
     switch ($info.Status) {
-        'found'    { Write-Green "     Found $($info.Urls.Count) copies"; return @{ Status = 'found'; Urls = $info.Urls } }
-        'error'    { Write-Yellow "     [!] Archive lookup failed: $($info.Error)"; return @{ Status = 'error'; Urls = @() } }
-        'metaonly' { Write-Yellow "     Metadata only"; return @{ Status = 'notfound'; Urls = @() } }
-        default    { Write-Yellow "     Not archived"; return @{ Status = 'notfound'; Urls = @() } }
+        'error'     { Write-Yellow "     [!] Archive lookup failed: $($info.Error)"; return @{ Status = 'error'; Urls = @() } }
+        'onyoutube' { Write-Yellow "     Still on YouTube, not archived"; return @{ Status = 'error'; Urls = @() } }
+        'found'     { Write-Yellow "     Only audio archived"; return @{ Status = 'notfound'; Urls = @() } }
+        'metaonly'  { Write-Yellow "     Metadata only"; return @{ Status = 'notfound'; Urls = @() } }
+        default     { Write-Yellow "     Not archived"; return @{ Status = 'notfound'; Urls = @() } }
     }
 }
 

@@ -724,10 +724,10 @@ class YouTubeDownloaderGUI:
         rf.grid(row=4, column=0, columnspan=4, sticky=tk.NSEW, pady=5)
         rf.columnconfigure(0, weight=1)
         rf.rowconfigure(0, weight=1)
-        cols = ("status", "video_id", "title", "url")
+        cols = ("status", "video_id", "source", "url")
         self.wayback_tree = ttk.Treeview(rf, columns=cols, show="headings", height=10)
-        for col, text, width, stretch in (("status", "Status", 170, False), ("video_id", "Video ID", 110, False),
-                                          ("title", "Title", 300, True), ("url", "URL", 380, True)):
+        for col, text, width, stretch in (("status", "Status", 130, False), ("video_id", "Video ID", 110, False),
+                                          ("source", "Copies", 220, False), ("url", "URL", 450, True)):
             self.wayback_tree.heading(col, text=text)
             self.wayback_tree.column(col, width=width, minwidth=80, stretch=stretch)
         ys = ttk.Scrollbar(rf, orient="vertical", command=self.wayback_tree.yview)
@@ -1186,34 +1186,55 @@ class YouTubeDownloaderGUI:
         messagebox.showinfo("Loaded", f"Settings loaded from:\n{config_file}")
 
     # ---------- Archive Check tab ----------
+    ARCHIVE_LABELS = {"found": "Found", "onyoutube": "Still on YouTube", "metaonly": "Metadata only",
+                      "notfound": "Not archived", "error": "Error"}
+
     def query_archive_aggregator(self, video_id, timeout=45):
-        result = {"found": False, "urls": [], "title": "", "sources": [], "verdict": {}, "error": None}
+        """Returns {"status": found|onyoutube|metaonly|notfound|error, "links": [(kind, source, url)], "error"}.
+        Only full videos and audio-only streams count; metadata pages, thumbnails and video-only
+        streams are ignored. The service does not return titles."""
+        result = {"status": "error", "links": [], "error": ""}
         try:
             req = urllib.request.Request(f"https://findyoutubevideo.thetechrobo.ca/api/v5/{video_id}",
-                                         headers={"User-Agent": "TakPlaylistDownloader/1.1"})
+                                         headers={"User-Agent": "TakPlaylistDownloader/1.2"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception as e:
             result["error"] = str(e)
             return result
-        result["verdict"] = data.get("verdict") or {}
         if data.get("status") == "bad.id":
-            result["error"] = "invalid video id"
+            result.update(status="notfound", error="invalid video id")
             return result
-        if not result["verdict"].get("video"):
-            return result
+        video, audio, seen = [], [], set()
+        on_youtube = meta = False
         for key in data.get("keys") or []:
             if not key.get("archived"):
                 continue
-            for avail in key.get("available") or []:
-                url = avail.get("url") or ""
-                if re.match(r"^https?://\S+$", url) and url not in result["urls"]:
-                    result["urls"].append(url)
-                    result["sources"].append(key.get("name") or key.get("service") or "unknown")
-        meta = data.get("metadata") or {}
-        if isinstance(meta, dict):
-            result["title"] = meta.get("title") or ""
-        result["found"] = bool(result["urls"])
+            if key.get("classname") == "YouTube":
+                on_youtube = True
+                continue
+            source = key.get("name") or "unknown"
+            for link in key.get("available") or []:
+                url = link.get("url") or ""
+                if not re.match(r"^https?://\S+$", url) or url in seen:
+                    continue
+                seen.add(url)
+                contains = link.get("contains") or {}
+                if contains.get("video"):
+                    video.append(("video", source, url))
+                elif contains.get("standalone_audio"):
+                    audio.append(("audio", source, url))
+                else:
+                    meta = True
+        result["links"] = video + audio
+        if result["links"]:
+            result["status"] = "found"
+        elif on_youtube:
+            result["status"] = "onyoutube"
+        elif meta or (data.get("verdict") or {}).get("metaonly"):
+            result["status"] = "metaonly"
+        else:
+            result["status"] = "notfound"
         return result
 
     def get_video_ids_from_file(self, filename):
@@ -1248,46 +1269,40 @@ class YouTubeDownloaderGUI:
         threading.Thread(target=self._wayback_worker, args=(ids, gen), daemon=True).start()
 
     def _wayback_worker(self, ids, gen):
-        found = missing = 0
+        counts = dict.fromkeys(self.ARCHIVE_LABELS, 0)
         total = len(ids)
+        checked = 0
         for i, vid in enumerate(ids):
             if not self.wayback_running or gen != self.wayback_generation:
                 break
-            self.ui(self._append, self.wayback_results, f"[{i + 1}/{total}] Checking {vid}...\n")
+            self.ui(self._append, self.wayback_results, f"[{i + 1}/{total}] {vid}\n")
             info = self.query_archive_aggregator(vid)
-            if info["found"]:
-                status = "FOUND"
-            elif info["verdict"].get("metaonly"):
-                status = "METAONLY"
-            elif info["error"]:
-                status = "ERROR"
+            status = info["status"]
+            counts[status] += 1
+            checked += 1
+            self.wayback_records.append({"id": vid, "status": status, "links": list(info["links"]),
+                                         "error": info["error"]})
+            if status == "found":
+                n_video = sum(1 for k, _, _ in info["links"] if k == "video")
+                n_audio = len(info["links"]) - n_video
+                parts = ([f"{n_video} video"] if n_video else []) + ([f"{n_audio} audio"] if n_audio else [])
+                summary = ", ".join(parts)
+                url = info["links"][0][2]
+                sources = ", ".join(dict.fromkeys(s for _, s, _ in info["links"]))
+                self.ui(self._append, self.wayback_results, f"    {summary} ({sources})\n")
+            elif status == "onyoutube":
+                summary, url = "", f"https://www.youtube.com/watch?v={vid}"
             else:
-                status = "NOTFOUND"
-            self.wayback_records.append({"id": vid, "status": status, "title": info["title"],
-                                         "urls": list(info["urls"]), "error": info["error"] or ""})
-            if info["found"]:
-                title = info["title"] or "(title not returned)"
-                row = ("Found", vid, title, info["urls"][0])
-                self.ui(lambda r=row: self.wayback_tree.insert("", tk.END, values=r))
-                self.ui(self._append, self.wayback_results, f"    Found via: {', '.join(dict.fromkeys(info['sources']))}\n")
-                found += 1
-            else:
-                if info["verdict"].get("metaonly"):
-                    note = "Metadata only"
-                elif info["error"]:
-                    note = "API error"
+                summary, url = "", f"https://web.archive.org/web/*/https://www.youtube.com/watch?v={vid}"
+                if status == "error":
                     self.ui(self._append, self.wayback_results, f"    Error: {info['error']}\n")
-                else:
-                    note = "Not archived"
-                url = f"https://web.archive.org/web/*/https://www.youtube.com/watch?v={vid}"
-                row = (note, vid, "", url)
-                self.ui(lambda r=row: self.wayback_tree.insert("", tk.END, values=r))
-                missing += 1
+            row = (self.ARCHIVE_LABELS[status], vid, summary, url)
+            self.ui(lambda r=row: self.wayback_tree.insert("", tk.END, values=r))
             self.ui(self.wayback_progress.config, {"value": i + 1})
             time_module.sleep(1.0)
         if gen == self.wayback_generation:
-            self.ui(self._append, self.wayback_results,
-                    f"\nChecked: {found + missing} of {total}\nFound: {found}\nNot found: {missing}\n")
+            summary = "  ".join(f"{self.ARCHIVE_LABELS[k]}: {v}" for k, v in counts.items())
+            self.ui(self._append, self.wayback_results, f"\nChecked: {checked} of {total}  {summary}\n")
             self.ui(self.wayback_check_btn.config, {"state": tk.NORMAL})
             self.wayback_running = False
 
@@ -1315,17 +1330,18 @@ class YouTubeDownloaderGUI:
                                             filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
         if not path:
             return
-        counts = {k: sum(1 for r in records if r["status"] == k) for k in ("FOUND", "METAONLY", "NOTFOUND", "ERROR")}
+        counts = {k: sum(1 for r in records if r["status"] == k) for k in self.ARCHIVE_LABELS}
         lines = ["Tak Playlist Downloader - Archive Check",
                  f"Date: {datetime.now():%Y-%m-%d %H:%M:%S}",
                  f"Folder: {folder}",
-                 f"Checked: {len(records)}  Found: {counts['FOUND']}  Metadata only: {counts['METAONLY']}  "
-                 f"Not archived: {counts['NOTFOUND']}  Errors: {counts['ERROR']}",
-                 "", "STATUS\tVIDEO_ID\tTITLE\tURLS"]
+                 f"Checked: {len(records)}  " + "  ".join(f"{self.ARCHIVE_LABELS[k]}: {v}" for k, v in counts.items()),
+                 ""]
         for r in records:
-            urls = " ".join(r["urls"]) if r["urls"] else (f"error: {r['error']}" if r["error"] else "")
-            title = (r["title"] or "").replace("\t", " ").replace("\n", " ")
-            lines.append(f"{r['status']}\t{r['id']}\t{title}\t{urls}")
+            line = f"{r['id']}  {self.ARCHIVE_LABELS[r['status']].upper()}"
+            if r["status"] == "error" and r["error"]:
+                line += f" ({r['error']})"
+            lines.append(line)
+            lines += [f"    {kind} ({source}): {url}" for kind, source, url in r["links"]]
         try:
             Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
             messagebox.showinfo("Exported", f"Saved {len(records)} results to:\n{path}")
@@ -1333,14 +1349,13 @@ class YouTubeDownloaderGUI:
             messagebox.showerror("Error", f"Could not write the file: {e}")
 
     def copy_wayback_links(self):
-        urls = [self.wayback_tree.item(i, "values")[3] for i in self.wayback_tree.get_children()
-                if self.wayback_tree.item(i, "values")[0] == "Found"]
+        urls = [url for r in self.wayback_records for _, _, url in r["links"]]
         if urls:
             self.root.clipboard_clear()
             self.root.clipboard_append("\n".join(urls))
-            messagebox.showinfo("Copied", f"Copied {len(urls)} archive links to the clipboard")
+            messagebox.showinfo("Copied", f"Copied {len(urls)} links")
         else:
-            messagebox.showinfo("No Links", "No archived copies found to copy")
+            messagebox.showinfo("No Links", "No archived copies found")
 
     def open_wayback_url(self, event):
         item = self.wayback_tree.identify_row(event.y)
