@@ -19,7 +19,8 @@ python -m pip install --upgrade pip pyinstaller >/dev/null || { echo "ERROR: fai
 python -m pip install --upgrade pystray pillow python-xlib >/dev/null || echo "WARN: pystray not installed - tray will be unavailable"
 
 rm -rf build dist
-python -m PyInstaller --noconfirm --clean Tak-Playlist-Downloader.spec || { echo "BUILD FAILED"; exit 1; }
+# pystray must not try to open a display during the build (headless CI)
+PYSTRAY_BACKEND=dummy python -m PyInstaller --noconfirm --clean Tak-Playlist-Downloader.spec || { echo "BUILD FAILED"; exit 1; }
 deactivate
 
 for script in Download-Playlist.sh Retry-Failed.sh Check-Archive.sh Tak-Common.sh; do

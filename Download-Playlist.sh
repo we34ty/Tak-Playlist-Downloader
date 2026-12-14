@@ -17,12 +17,13 @@ show_help() {
     echo "  -f FORMAT    $AUDIO_FORMATS $VIDEO_FORMATS (default: mp3)"
     echo "  -q QUALITY   low, mid, high (default: mid)"
     echo "  -b BROWSER   $VALID_BROWSERS (default: auto)"
+    echo "  -c FILE      Cookies file (default: cookies.txt next to the scripts, if present)"
     echo "  -a           Archive recovery"
 }
 
-ARG_P=""; ARG_O=""; ARG_T=""; ARG_F=""; ARG_Q=""; ARG_B=""
+ARG_P=""; ARG_O=""; ARG_T=""; ARG_F=""; ARG_Q=""; ARG_B=""; ARG_C=""
 HAS_P=0; HAS_T=0; HAS_F=0; HAS_Q=0; HAS_B=0; HAS_A=0
-while getopts "p:o:t:f:q:b:ah" opt; do
+while getopts "p:o:t:f:q:b:c:ah" opt; do
     case $opt in
         p) ARG_P="$OPTARG"; HAS_P=1 ;;
         o) ARG_O="$OPTARG" ;;
@@ -30,6 +31,7 @@ while getopts "p:o:t:f:q:b:ah" opt; do
         f) ARG_F="$OPTARG"; HAS_F=1 ;;
         q) ARG_Q="$OPTARG"; HAS_Q=1 ;;
         b) ARG_B="$OPTARG"; HAS_B=1 ;;
+        c) ARG_C="$OPTARG" ;;
         a) HAS_A=1 ;;
         h) show_help; exit 0 ;;
         *) show_help; exit 1 ;;
@@ -84,7 +86,7 @@ ok "Tak Playlist Downloader"
 ok "========================================="
 echo "Output: $OUTPUT_DIR"
 echo "Format: $FORMAT   Quality: $QUALITY   Delay: ${SLEEP_INTERVAL}s   Archive: $([ "$ENABLE_ARCHIVE" = true ] && echo on || echo off)"
-init_cookies "$BROWSER"
+init_cookies "$BROWSER" "$ARG_C"
 echo ""
 
 check_internet || wait_for_internet 3600
@@ -150,9 +152,8 @@ while IFS= read -r video_id <&3; do
     else
         err "  [X] $DL_MSG"
         if [ "$DL_KIND" = ratelimit ]; then
-            warn "  [!] Rate limited, waiting 120s"
-            add_id "$video_id" "$FAILED_LOG"; NEWLY_FAILED=$((NEWLY_FAILED + 1))
-            sleep 120
+            add_id "$video_id" "$FAILED_LOG"
+            stop_rate_limited
         elif [ "$DL_KIND" = unavailable ] && [ "$ENABLE_ARCHIVE" = true ]; then
             archive_download "$video_id" "$STAGING"; AR=$?
             if [ $AR -eq 0 ] && complete_staged "$STAGING" "$OUTPUT_DIR" "$FORMAT" "$QUALITY"; then

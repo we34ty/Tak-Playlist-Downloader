@@ -218,22 +218,92 @@ find_installed_browsers() {
     return 0
 }
 
-init_cookies() {   # init_cookies BROWSER
+# cookie_file_state FILE -> prints missing | invalid | loggedin | anonymous (also strips CRLF)
+cookie_file_state() {
+    [ -f "$1" ] || { echo missing; return; }
+    head -n 1 "$1" | grep -Eq '^[[:space:]]*# (Netscape )?HTTP Cookie File' || { echo invalid; return; }
+    if grep -q "$(printf '\r')" "$1"; then tr -d '\r' < "$1" > "$1.tmp" && mv "$1.tmp" "$1"; fi
+    if awk -F'\t' 'NF >= 7 && $1 ~ /youtube\.com$/ && ($6 == "LOGIN_INFO" || $6 == "SAPISID" || $6 == "__Secure-3PAPISID") { f = 1 } END { exit !f }' "$1"; then
+        echo loggedin
+    else
+        echo anonymous
+    fi
+}
+
+init_cookies() {   # init_cookies BROWSER [COOKIE_FILE]
+    # Priority: cookie file argument, then cookies.txt next to the scripts, then browser cookies. 'none' disables all.
+    COOKIE_NAMES=(); COOKIE_SPECS=(); COOKIE_INDEX=0; COOKIE_FILE=""; COOKIE_LOGGED_IN=0
+    if [ "$1" != none ]; then
+        local file="${2:-$SCRIPT_DIR/cookies.txt}" state
+        case "$file" in /*) ;; *) file="$(pwd)/$file" ;; esac
+        if [ -n "$2" ] || [ -f "$file" ]; then
+            state=$(cookie_file_state "$file")
+            case "$state" in
+                missing) warn "[!] Cookies file not found: $file" ;;
+                invalid) warn "[!] Not a Netscape cookies file: $file" ;;
+                *)
+                    COOKIE_FILE="$file"
+                    echo "Cookies: file $file"
+                    if [ "$state" = loggedin ]; then COOKIE_LOGGED_IN=1; else warn "[!] Cookies file is not logged in to YouTube"; fi
+                    return 0 ;;
+            esac
+        fi
+    fi
     COOKIE_NAMES=(); COOKIE_SPECS=(); COOKIE_INDEX=0
     case "$1" in
         none) ;;
         auto) find_installed_browsers ;;
         *)    add_cookie_candidate "$1" "$1" ;;
     esac
-    if [ ${#COOKIE_NAMES[@]} -eq 0 ]; then echo "Cookies: none"
-    elif [ "$1" = auto ]; then echo "Cookies: auto (${COOKIE_NAMES[*]})"
-    else echo "Cookies: $1"; fi
+    COOKIE_LOGGED_IN=0
+    if [ ${#COOKIE_NAMES[@]} -eq 0 ]; then echo "Cookies: none"; return 0; fi
+
+    # Pick the first browser that is logged in to YouTube; otherwise the first readable one
+    echo "Checking browser cookies..."
+    local i state chosen=-1 fallback=-1
+    for i in "${!COOKIE_NAMES[@]}"; do
+        state=$(browser_login_state "${COOKIE_SPECS[$i]}")
+        case "$state" in
+            loggedin)  echo "  ${COOKIE_NAMES[$i]}: logged in" ;;
+            anonymous) echo "  ${COOKIE_NAMES[$i]}: not logged in" ;;
+            *)         echo "  ${COOKIE_NAMES[$i]}: can't read cookies" ;;
+        esac
+        if [ "$state" = loggedin ]; then chosen=$i; break; fi
+        if [ "$state" = anonymous ] && [ $fallback -lt 0 ]; then fallback=$i; fi
+    done
+    if [ $chosen -ge 0 ]; then COOKIE_LOGGED_IN=1; else chosen=$fallback; fi
+    if [ $chosen -ge 0 ]; then
+        COOKIE_NAMES=("${COOKIE_NAMES[$chosen]}"); COOKIE_SPECS=("${COOKIE_SPECS[$chosen]}")
+        echo "Cookies: ${COOKIE_NAMES[0]}"
+    else
+        COOKIE_NAMES=(); COOKIE_SPECS=()
+        echo "Cookies: none"
+    fi
+    [ $COOKIE_LOGGED_IN -eq 0 ] && warn "[!] No browser is logged in to YouTube"
+    return 0
+}
+
+# browser_login_state SPEC -> prints loggedin | anonymous | error
+# Exports the browser's cookies with yt-dlp, looks for YouTube login cookies, deletes the file.
+browser_login_state() {
+    local tmp out
+    tmp="${TMPDIR:-/tmp}/tak-cookies-$$-$RANDOM.txt"
+    out=$( (umask 077; "$YTDLP" --cookies-from-browser "$1" --cookies "$tmp" --skip-download --flat-playlist \
+            --playlist-items 1 --no-warnings -- "https://www.youtube.com/feed/history" 2>&1 </dev/null) )
+    if [ "$(error_kind "$out")" = cookies ] || [ ! -f "$tmp" ]; then rm -f "$tmp"; echo error; return; fi
+    if awk -F'\t' 'NF >= 7 && $1 ~ /youtube\.com$/ && ($6 == "LOGIN_INFO" || $6 == "SAPISID" || $6 == "__Secure-3PAPISID") { f = 1 } END { exit !f }' "$tmp"; then
+        echo loggedin
+    else
+        echo anonymous
+    fi
+    rm -f "$tmp"
 }
 
 cookies_active() { [ "$COOKIE_INDEX" -lt "${#COOKIE_NAMES[@]}" ]; }
 
 cookie_status() {
-    if cookies_active; then echo "${COOKIE_NAMES[$COOKIE_INDEX]}"; else echo "none"; fi
+    if [ -n "$COOKIE_FILE" ]; then echo "file"
+    elif cookies_active; then echo "${COOKIE_NAMES[$COOKIE_INDEX]}"; else echo "none"; fi
 }
 
 skip_cookie_candidate() {
@@ -266,7 +336,7 @@ set_format_args() {   # fills FORMAT_ARGS array
 
 error_kind() {   # error_kind "OUTPUT" -> unavailable | ratelimit | cookies | other
     local out="$1"
-    if echo "$out" | grep -Eqi 'HTTP Error 429|rate.?limit|confirm you.?re not a bot|too many requests'; then echo ratelimit
+    if echo "$out" | grep -Eqi 'HTTP Error 429|rate.?limit|confirm you.{0,3}re not a bot|too many requests'; then echo ratelimit
     elif echo "$out" | grep -Eqi 'could not (copy|find|open|load).{0,60}cookie|failed to (decrypt|load cookies)|cookies? database|app.?bound|extracting cookies from .{0,30} failed|no secret ?key|keyring'; then echo cookies
     elif echo "$out" | grep -Eqi "video unavailable|this video (has been|is) (removed|no longer available|unavailable|private)|private video|account associated with this video has been terminated|removed by the uploader|copyright (claim|grounds)|violating youtube|does not exist|video is not available"; then echo unavailable
     else echo other; fi
@@ -283,7 +353,10 @@ error_summary() {
 ytdlp_with_cookies() {
     local rc
     while true; do
-        if cookies_active; then
+        if [ -n "$COOKIE_FILE" ]; then
+            # yt-dlp reads the file and writes refreshed cookies back into it
+            YT_OUT=$("$YTDLP" --cookies "$COOKIE_FILE" "$@" 2>&1 </dev/null); rc=$?
+        elif cookies_active; then
             YT_OUT=$("$YTDLP" --cookies-from-browser "${COOKIE_SPECS[$COOKIE_INDEX]}" "$@" 2>&1 </dev/null); rc=$?
         else
             YT_OUT=$("$YTDLP" "$@" 2>&1 </dev/null); rc=$?
@@ -297,8 +370,8 @@ ytdlp_with_cookies() {
     done
 }
 
-# youtube_download ID STAGING_DIR -> sets DL_KIND and DL_MSG, returns 0 on success
-youtube_download() {
+# youtube_download_once ID STAGING_DIR -> sets DL_KIND and DL_MSG, returns 0 on success
+youtube_download_once() {
     local id="$1" staging="$2"
     if ytdlp_with_cookies --no-playlist --no-progress --newline --extractor-args youtubetab:skip=authcheck \
             --trim-filenames 150 --continue --no-overwrites \
@@ -308,6 +381,25 @@ youtube_download() {
     fi
     DL_KIND=$(error_kind "$YT_OUT"); DL_MSG=$(error_summary "$YT_OUT")
     return 1
+}
+
+# youtube_download ID STAGING_DIR -> like youtube_download_once, but waits and retries when YouTube blocks requests
+youtube_download() {
+    local wait
+    for wait in 120 300 600 0; do
+        youtube_download_once "$1" "$2" && return 0
+        [ "$DL_KIND" != ratelimit ] && return 1
+        [ "$wait" -eq 0 ] && return 1
+        warn "  [!] Blocked by YouTube, retrying in $((wait / 60)) min"
+        sleep "$wait"
+    done
+    return 1
+}
+
+stop_rate_limited() {
+    err "YouTube is still blocking requests. Stopped, run again later."
+    [ "${COOKIE_LOGGED_IN:-0}" -eq 0 ] && warn "Logging in to YouTube in Firefox, or using a cookies file (-c), usually helps."
+    exit 3
 }
 
 # ---------- archive aggregator ----------

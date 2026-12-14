@@ -49,10 +49,19 @@ Optional: `pip install pystray pillow` for the system tray (when running from so
 | Format | mp3, m4a, aac, opus, flac, wav, mp4, webm, mkv, avi, mov | mp3 |
 | Quality | low, mid, high | mid |
 | Archive recovery | Search archives for deleted videos | off |
-| Cookies from browser | Browser to take YouTube cookies from. `auto` tries installed browsers | auto |
+| Cookies from browser | Browser to take YouTube cookies from. `auto` picks one that is logged in to YouTube | auto |
+| Cookies file | Exported cookies file, used instead of browser cookies | none |
 | System tray | Keep running in the tray when the window is closed | on (Windows) |
 
-On Windows, cookies from Chromium-based browsers often can't be read. Firefox works best.
+## Cookies
+
+YouTube often asks to "confirm you're not a bot" without a logged-in session. On Windows, yt-dlp can only read Firefox cookies; Chrome, Edge, Dia and other Chromium-based browsers encrypt theirs. On Linux and macOS those browsers work too. Otherwise use a cookies file:
+
+1. Install a cookies.txt exporter extension, e.g. "Get cookies.txt LOCALLY"
+2. Open a private window, log in to YouTube, export cookies for youtube.com, close the window
+3. Save the file as `cookies.txt` next to the program, or pick it in Settings (`-c FILE` on the command line)
+
+yt-dlp keeps the file updated, so it only needs to be exported once. The file contains your login, don't share it.
 
 ## Folder Structure
 
@@ -92,7 +101,8 @@ On Linux use the `.sh` scripts with the same options.
 | `-t SEC` | Delay | 11 |
 | `-f FORMAT` | Format | mp3 |
 | `-q QUALITY` | low, mid, high | mid |
-| `-b BROWSER` | auto, none, firefox, chrome, chromium, edge, brave, opera, vivaldi, dia (Windows), safari (macOS) | auto |
+| `-b BROWSER` | Windows: auto, none, firefox. Linux/macOS: also chrome, chromium, edge, brave, opera, vivaldi, safari | auto |
+| `-c FILE` | Cookies file | `cookies.txt` next to the scripts, if present |
 | `-a` | Archive recovery (Download only) | off |
 
 **Check-Archive**

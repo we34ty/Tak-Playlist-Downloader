@@ -4,6 +4,10 @@
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$OutputEncoding = [System.Text.Encoding]::UTF8
+# Make yt-dlp (Python) write UTF-8 when its output is captured
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch { }
@@ -13,7 +17,8 @@ $UserAgent = 'TakPlaylistDownloader/1.2'
 $AudioFormats = @('mp3', 'm4a', 'aac', 'flac', 'wav', 'opus')
 $VideoFormats = @('mp4', 'webm', 'mkv', 'avi', 'mov')
 $ThumbnailFormats = @('mp3', 'm4a', 'flac', 'opus', 'mp4', 'mkv', 'mov')
-$ValidBrowsers = @('auto', 'none', 'firefox', 'chrome', 'chromium', 'edge', 'brave', 'opera', 'vivaldi', 'dia')
+# Chromium-based browsers encrypt and lock their cookies on Windows; use Firefox or a cookies file
+$ValidBrowsers = @('auto', 'none', 'firefox')
 $IgnoredExtensions = @('part', 'ytdl', 'temp', 'tmp', 'jpg', 'jpeg', 'png', 'webp', 'json', 'description', 'vtt', 'srt', 'ass', 'lrc')
 
 function Write-Red     { Write-Host ($args -join ' ') -ForegroundColor Red }
@@ -285,52 +290,109 @@ function Wait-ForInternet {
 $script:CookieCandidates = @()
 $script:CookieIndex = 0
 
-function Get-DiaProfile {
-    $packages = Join-Path $env:LOCALAPPDATA 'Packages'
-    foreach ($d in @(Get-ChildItem -LiteralPath $packages -Directory -Filter 'TheBrowserCompany.Dia_*' -ErrorAction SilentlyContinue)) {
-        $p = Join-Path $d.FullName 'LocalCache\Local\Dia\User Data\Default'
-        if (Test-Path -LiteralPath (Join-Path $p 'Network\Cookies')) { return $p }
-    }
-    $p = Join-Path $env:LOCALAPPDATA 'Dia\User Data\Default'
-    if (Test-Path -LiteralPath $p) { return $p }
-    return $null
-}
-
 function Find-InstalledBrowsers {
     $list = @()
     if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Mozilla\Firefox\Profiles')) { $list += [pscustomobject]@{ Name = 'firefox'; Spec = 'firefox' } }
-    $chromium = @(
-        @('edge', 'Microsoft\Edge\User Data'), @('chrome', 'Google\Chrome\User Data'),
-        @('brave', 'BraveSoftware\Brave-Browser\User Data'), @('vivaldi', 'Vivaldi\User Data'),
-        @('chromium', 'Chromium\User Data'))
-    foreach ($b in $chromium) {
-        if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA $b[1])) { $list += [pscustomobject]@{ Name = $b[0]; Spec = $b[0] } }
-    }
-    if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'Opera Software\Opera Stable')) { $list += [pscustomobject]@{ Name = 'opera'; Spec = 'opera' } }
-    $dia = Get-DiaProfile
-    if ($dia) { $list += [pscustomobject]@{ Name = 'dia'; Spec = "chromium:$dia" } }
     return $list
 }
 
+function Test-CookieFile {
+    # Returns 'missing', 'invalid', 'loggedin' or 'anonymous'. Fixes line endings for Windows.
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'missing' }
+    $text = [System.IO.File]::ReadAllText($Path)
+    if ($text -notmatch '^\s*# (Netscape )?HTTP Cookie File') { return 'invalid' }
+    if ($text -match "[^\r]`n") {
+        [System.IO.File]::WriteAllText($Path, ($text -replace "`r?`n", "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    foreach ($line in ($text -split "`r?`n")) {
+        $p = $line.Split("`t")
+        if ($p.Count -ge 7 -and $p[0] -match 'youtube\.com$' -and @('LOGIN_INFO', 'SAPISID', '__Secure-3PAPISID') -contains $p[5]) {
+            return 'loggedin'
+        }
+    }
+    return 'anonymous'
+}
+
 function Initialize-Cookies {
-    param([string]$Browser)
+    # Priority: -c FILE, then cookies.txt next to the scripts, then browser cookies. 'none' disables all.
+    param([string]$Browser, [string]$CookieFile)
     $script:CookieIndex = 0
+    $script:CookieFile = $null
+    $script:CookieLoggedIn = $false
+    if ($Browser -ne 'none') {
+        $file = if ($CookieFile) { $CookieFile } else { Join-Path $ScriptDir 'cookies.txt' }
+        $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+        if ($CookieFile -or (Test-Path -LiteralPath $file)) {
+            switch (Test-CookieFile $file) {
+                'missing' { Write-Yellow "[!] Cookies file not found: $file" }
+                'invalid' { Write-Yellow "[!] Not a Netscape cookies file: $file" }
+                'loggedin' {
+                    $script:CookieFile = $file; $script:CookieCandidates = @(); $script:CookieLoggedIn = $true
+                    Write-Host "Cookies: file $file"
+                    return
+                }
+                default {
+                    $script:CookieFile = $file; $script:CookieCandidates = @()
+                    Write-Host "Cookies: file $file"
+                    Write-Yellow "[!] Cookies file is not logged in to YouTube"
+                    return
+                }
+            }
+        }
+    }
     switch ($Browser) {
         'none' { $script:CookieCandidates = @() }
         'auto' { $script:CookieCandidates = @(Find-InstalledBrowsers) }
-        'dia' {
-            $p = Get-DiaProfile
-            if ($p) { $script:CookieCandidates = @([pscustomobject]@{ Name = 'dia'; Spec = "chromium:$p" }) }
-            else { Write-Yellow "[!] Dia profile not found"; $script:CookieCandidates = @() }
-        }
         default { $script:CookieCandidates = @([pscustomobject]@{ Name = $Browser; Spec = $Browser }) }
     }
-    if ($script:CookieCandidates.Count -eq 0) { Write-Host "Cookies: none" }
-    elseif ($Browser -eq 'auto') { Write-Host "Cookies: auto ($(($script:CookieCandidates | ForEach-Object { $_.Name }) -join ', '))" }
-    else { Write-Host "Cookies: $Browser" }
+    $script:CookieLoggedIn = $false
+    if ($script:CookieCandidates.Count -eq 0) { Write-Host "Cookies: none"; return }
+
+    # Pick the first browser that is logged in to YouTube; otherwise the first readable one
+    Write-Host "Checking browser cookies..."
+    $chosen = $null; $fallback = $null
+    foreach ($c in $script:CookieCandidates) {
+        $state = Test-BrowserLogin $c
+        switch ($state) {
+            'loggedin'  { Write-Host "  $($c.Name): logged in" }
+            'anonymous' { Write-Host "  $($c.Name): not logged in" }
+            default     { Write-Host "  $($c.Name): can't read cookies" }
+        }
+        if ($state -eq 'loggedin') { $chosen = $c; break }
+        if ($state -eq 'anonymous' -and -not $fallback) { $fallback = $c }
+    }
+    if ($chosen) { $script:CookieLoggedIn = $true } else { $chosen = $fallback }
+    if ($chosen) { $script:CookieCandidates = @($chosen); Write-Host "Cookies: $($chosen.Name)" }
+    else { $script:CookieCandidates = @(); Write-Host "Cookies: none" }
+    if (-not $script:CookieLoggedIn) { Write-Yellow "[!] No browser is logged in to YouTube" }
+}
+
+function Test-BrowserLogin {
+    # Exports the browser's cookies with yt-dlp and looks for YouTube login cookies.
+    # Returns 'loggedin', 'anonymous' or 'error'. The exported file is deleted right away.
+    param($Candidate)
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tak-" + [guid]::NewGuid().ToString('N') + ".txt")
+    try {
+        $r = Invoke-YtDlp -Arguments @('--cookies-from-browser', $Candidate.Spec, '--cookies', $tmp,
+            '--skip-download', '--flat-playlist', '--playlist-items', '1', '--no-warnings',
+            '--', 'https://www.youtube.com/feed/history')
+        if ((Get-ErrorKind $r.Output) -eq 'cookies' -or -not (Test-Path -LiteralPath $tmp)) { return 'error' }
+        foreach ($line in [System.IO.File]::ReadAllLines($tmp)) {
+            $p = $line.Split("`t")
+            if ($p.Count -ge 7 -and $p[0] -match 'youtube\.com$' -and @('LOGIN_INFO', 'SAPISID', '__Secure-3PAPISID') -contains $p[5]) {
+                return 'loggedin'
+            }
+        }
+        return 'anonymous'
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Get-CookieArgs {
+    # yt-dlp reads the file and writes refreshed cookies back into it
+    if ($script:CookieFile) { return @('--cookies', $script:CookieFile) }
     if ($script:CookieIndex -lt $script:CookieCandidates.Count) {
         return @('--cookies-from-browser', $script:CookieCandidates[$script:CookieIndex].Spec)
     }
@@ -338,6 +400,7 @@ function Get-CookieArgs {
 }
 
 function Get-CookieStatus {
+    if ($script:CookieFile) { return 'file' }
     if ($script:CookieIndex -lt $script:CookieCandidates.Count) { return "$($script:CookieCandidates[$script:CookieIndex].Name)" }
     return 'none'
 }
@@ -413,7 +476,7 @@ function Invoke-YtDlpWithCookies {
     }
 }
 
-function Invoke-YouTubeDownload {
+function Invoke-YouTubeDownloadOnce {
     # Downloads one video into $StagingDir. Returns @{ Success; Kind; Message }
     param([string]$VideoId, [string]$StagingDir, [string[]]$FormatArgs)
     $common = @('--no-playlist', '--no-progress', '--newline', '--ffmpeg-location', $script:FfmpegExe,
@@ -423,6 +486,24 @@ function Invoke-YouTubeDownload {
     $r = Invoke-YtDlpWithCookies -Arguments ($common + $FormatArgs + @('--', "https://www.youtube.com/watch?v=$VideoId"))
     if ($r.ExitCode -eq 0) { return @{ Success = $true; Kind = 'ok'; Message = '' } }
     return @{ Success = $false; Kind = (Get-ErrorKind $r.Output); Message = (Get-ErrorSummary $r.Output) }
+}
+
+function Invoke-YouTubeDownload {
+    # Same as Invoke-YouTubeDownloadOnce, but waits and retries the same video when YouTube blocks requests
+    param([string]$VideoId, [string]$StagingDir, [string[]]$FormatArgs)
+    $waits = @(120, 300, 600)
+    for ($i = 0; ; $i++) {
+        $res = Invoke-YouTubeDownloadOnce -VideoId $VideoId -StagingDir $StagingDir -FormatArgs $FormatArgs
+        if ($res.Success -or $res.Kind -ne 'ratelimit' -or $i -ge $waits.Count) { return $res }
+        Write-Yellow "  [!] Blocked by YouTube, retrying in $($waits[$i] / 60) min"
+        Start-Sleep -Seconds $waits[$i]
+    }
+}
+
+function Stop-RateLimited {
+    Write-Red "YouTube is still blocking requests. Stopped, run again later."
+    if (-not $script:CookieLoggedIn) { Write-Yellow "Logging in to YouTube in Firefox, or using a cookies file (-c), usually helps." }
+    exit 3
 }
 
 # ---------- archive aggregator ----------

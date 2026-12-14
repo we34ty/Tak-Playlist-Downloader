@@ -1,9 +1,23 @@
-ffmpeg.exe
-Test2/
-Test1/
-dist/
-build/
-gui_settings.json
+# Exported cookies contain your login - never commit them
+cookies.txt
+*.cookies.txt
+
+# Downloaded tools
+yt-dlp
 yt-dlp.exe
+ffmpeg.exe
 ffprobe.exe
-.vscode/
+deno
+deno.exe
+
+# Build output
+build/
+dist/
+dist-linux/
+.build-venv/
+__pycache__/
+
+# Other
+Test1/
+Test2/
+gui_settings.json

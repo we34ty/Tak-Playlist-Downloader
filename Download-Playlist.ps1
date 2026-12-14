@@ -8,6 +8,7 @@ param(
     [string]$f,
     [string]$q,
     [string]$b,
+    [string]$c,
     [switch]$a,
     [switch]$h
 )
@@ -29,6 +30,7 @@ function Show-Help {
     Write-Host "  -f FORMAT    $(($AudioFormats + $VideoFormats) -join ', ') (default: mp3)"
     Write-Host "  -q QUALITY   low, mid, high (default: mid)"
     Write-Host "  -b BROWSER   $($ValidBrowsers -join ', ') (default: auto)"
+    Write-Host "  -c FILE      Cookies file (default: cookies.txt next to the scripts, if present)"
     Write-Host "  -a           Archive recovery"
 }
 
@@ -54,7 +56,7 @@ if ($PlaylistUrl -notmatch '^https?://') { Write-Red "ERROR: Invalid playlist UR
 if ($null -eq $SleepInterval -or $SleepInterval -lt 0) { Write-Red "ERROR: Invalid delay"; exit 1 }
 if (@('low', 'mid', 'high') -notcontains $Quality) { Write-Red "ERROR: Invalid quality '$Quality'"; exit 1 }
 if (($AudioFormats + $VideoFormats) -notcontains $Format) { Write-Red "ERROR: Unsupported format '$Format'"; exit 1 }
-if ($ValidBrowsers -notcontains $Browser) { Write-Red "ERROR: Unsupported browser '$Browser'"; exit 1 }
+if ($ValidBrowsers -notcontains $Browser) { Write-Yellow "[!] Browser '$Browser' not supported on Windows, using auto"; $Browser = 'auto' }
 
 $PlaylistUrl = $PlaylistUrl -replace '([?&])si=[^&]*&?', '$1' -replace '[?&]$', ''
 
@@ -90,7 +92,7 @@ Write-Green "Tak Playlist Downloader"
 Write-Green "========================================="
 Write-Host "Output: $OutputDir"
 Write-Host "Format: $Format   Quality: $Quality   Delay: ${SleepInterval}s   Archive: $(if ($EnableArchive) { 'on' } else { 'off' })"
-Initialize-Cookies -Browser $Browser
+Initialize-Cookies -Browser $Browser -CookieFile $c
 Write-Host ""
 
 if (-not (Test-Internet)) { Wait-ForInternet }
@@ -158,9 +160,8 @@ foreach ($video_id in $VideoIds) {
     } else {
         Write-Red "  [X] $($res.Message)"
         if ($res.Kind -eq 'ratelimit') {
-            Write-Yellow "  [!] Rate limited, waiting 120s"
-            Add-Id $Failed $FailedLog $video_id; $NewlyFailed++
-            Start-Sleep -Seconds 120
+            Add-Id $Failed $FailedLog $video_id
+            Stop-RateLimited
         } elseif ($res.Kind -eq 'unavailable' -and $EnableArchive) {
             $ar = Invoke-ArchiveDownload -VideoId $video_id -StagingDir $staging
             $final = $null

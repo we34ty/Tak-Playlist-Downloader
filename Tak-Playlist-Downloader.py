@@ -47,9 +47,13 @@ except Exception as _e:  # ImportError, or no usable backend (e.g. no display / 
 
 FORMATS = ["mp3", "m4a", "aac", "opus", "flac", "wav", "mp4", "webm", "mkv", "avi", "mov"]
 QUALITIES = ["low", "mid", "high"]
-BROWSERS = ["auto", "none", "firefox", "chrome", "chromium", "edge", "brave", "opera", "vivaldi"]
-BROWSERS += ["dia"] if IS_WINDOWS else ["safari"]
+# Chromium-based browsers encrypt and lock their cookies on Windows, so only Firefox is offered there
+if IS_WINDOWS:
+    BROWSERS = ["auto", "none", "firefox"]
+else:
+    BROWSERS = ["auto", "none", "firefox", "chrome", "chromium", "edge", "brave", "opera", "vivaldi", "safari"]
 SCHEDULE_TYPES = ["minutes", "hours", "days", "weeks", "months"]
+COOKIE_HELP_URL = "https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies"
 PROGRESS_RE = re.compile(r"\[\s*(\d+)\s*/\s*(\d+)\s*\]")
 TOOL_RE = re.compile(r"^\[DOWNLOAD\]\s+(.+?):\s+(?:(\d+)%|([\d.]+) MB)")
 STAGE_RE = re.compile(r"^(?:\[SETUP\]\s*)?(Fetching playlist|Checking for yt-dlp updates|Extracting ffmpeg|Installing missing packages)")
@@ -243,6 +247,7 @@ class YouTubeDownloaderGUI:
 
         self.dark_mode = tk.BooleanVar(value=False)
         self.browser_var = tk.StringVar(value="auto")
+        self.cookie_file_var = tk.StringVar(value="")
         # Tray on by default on Windows; opt-in on Linux (needs a desktop with a system tray)
         self.tray_var = tk.BooleanVar(value=IS_WINDOWS and PYSTRAY_AVAILABLE)
 
@@ -815,6 +820,17 @@ class YouTubeDownloaderGUI:
         cb = ttk.Combobox(dl, textvariable=self.browser_var, values=BROWSERS, state="readonly", width=12)
         cb.grid(row=0, column=1, sticky=tk.W, padx=6)
         cb.bind("<<ComboboxSelected>>", lambda e: self.schedule_save_settings())
+        ttk.Label(dl, text="Cookies file:").grid(row=1, column=0, sticky=tk.W, pady=(6, 0))
+        dl.columnconfigure(1, weight=1)
+        cf = ttk.Frame(dl)
+        cf.grid(row=1, column=1, sticky=tk.EW, padx=6, pady=(6, 0))
+        ce = ttk.Entry(cf, textvariable=self.cookie_file_var)
+        ce.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ce.bind("<KeyRelease>", lambda e: self.schedule_save_settings())
+        ttk.Button(cf, text="Browse", command=self.browse_cookie_file).pack(side=tk.LEFT, padx=(5, 0))
+        ttk.Button(cf, text="Clear", command=self.clear_cookie_file).pack(side=tk.LEFT, padx=(5, 0))
+        ttk.Button(cf, text="How to export",
+                   command=lambda: webbrowser.open(COOKIE_HELP_URL)).pack(side=tk.LEFT, padx=(5, 0))
 
         ap = ttk.LabelFrame(f, text="Appearance", padding=10)
         ap.grid(row=3, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
@@ -900,6 +916,7 @@ class YouTubeDownloaderGUI:
         if url:
             cmd += ["-p", url]
         cmd += ["-o", output, "-t", sleep, "-f", fmt or "mp3", "-q", quality or "mid", "-b", self.browser_var.get()]
+        cmd += self.cookie_args()
         if kind == "download" and self.download_archive.get():
             cmd.append("-a")
         return cmd, output
@@ -1038,6 +1055,7 @@ class YouTubeDownloaderGUI:
             "dark_mode": self.dark_mode.get(),
             "tray": self.tray_var.get(),
             "browser": self.browser_var.get(),
+            "cookie_file": self.cookie_file_var.get().strip(),
             "last_saved": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         try:
@@ -1075,6 +1093,7 @@ class YouTubeDownloaderGUI:
         self._set_entry(self.wayback_output, w.get("output", ""))
         if s.get("browser") in BROWSERS:
             self.browser_var.set(s["browser"])
+        self.cookie_file_var.set(s.get("cookie_file", ""))
         saved_dir = s.get("scripts_dir", "")
         if saved_dir and (Path(saved_dir) / f"Download-Playlist{self.script_ext}").exists():
             self.script_dir = Path(saved_dir)
@@ -1101,6 +1120,21 @@ class YouTubeDownloaderGUI:
         if folder:
             self.scripts_dir_var.set(folder)
             self.apply_scripts_dir(show_error=True)
+
+    def browse_cookie_file(self):
+        path = filedialog.askopenfilename(title="Cookies file",
+                                          filetypes=[("Cookies file", "*.txt"), ("All files", "*.*")])
+        if path:
+            self.cookie_file_var.set(os.path.normpath(path))
+            self.save_settings()
+
+    def clear_cookie_file(self):
+        self.cookie_file_var.set("")
+        self.save_settings()
+
+    def cookie_args(self):
+        path = self.cookie_file_var.get().strip()
+        return ["-c", path] if path else []
 
     def browse_folder(self, entry):
         folder = filedialog.askdirectory(initialdir=entry.get() or self.current_browse_dir)
@@ -1526,6 +1560,7 @@ class YouTubeDownloaderGUI:
             return None, error
         cmd += ["-p", task.playlist_url, "-o", task.output_dir, "-t", str(safe_int(task.sleep, 11)),
                 "-f", task.format, "-q", task.quality, "-b", self.browser_var.get()]
+        cmd += self.cookie_args()
         if task.enable_archive:
             cmd.append("-a")
         return cmd, None

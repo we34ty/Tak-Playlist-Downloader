@@ -1,20 +1,27 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 import sys
-from PyInstaller.utils.hooks import collect_all
+from importlib.util import find_spec
+
+# Importing pystray on Linux connects to an X display, which CI runners don't have.
+# Never import it here, and force its dummy backend for any PyInstaller hook subprocesses.
+os.environ['PYSTRAY_BACKEND'] = 'dummy'
 
 datas = []
 binaries = []
 hiddenimports = []
 
-# pystray / Pillow provide the optional system tray (Windows and Linux)
-try:
-    import pystray  # noqa: F401
-    tmp_ret = collect_all('pystray')
-    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-    hiddenimports += ['PIL.Image', 'PIL.ImageDraw']
-    if sys.platform.startswith('linux'):
-        hiddenimports += ['pystray._xorg', 'pystray._appindicator', 'Xlib']
-except ImportError:
+if find_spec('pystray') is not None:
+    hiddenimports += ['pystray', 'pystray._base', 'pystray._util', 'PIL.Image', 'PIL.ImageDraw']
+    if sys.platform == 'win32':
+        hiddenimports += ['pystray._win32', 'pystray._util.win32']
+    elif sys.platform == 'darwin':
+        hiddenimports += ['pystray._darwin']
+    else:
+        hiddenimports += ['pystray._xorg', 'pystray._appindicator', 'pystray._gtk',
+                          'pystray._util.gtk', 'pystray._util.notify_dbus',
+                          'Xlib', 'Xlib.display', 'Xlib.XK', 'Xlib.threaded']
+else:
     print('pystray not installed - building without system tray support')
 
 a = Analysis(

@@ -7,6 +7,7 @@ param(
     [string]$f,
     [string]$q,
     [string]$b,
+    [string]$c,
     [switch]$h
 )
 
@@ -26,6 +27,7 @@ function Show-Help {
     Write-Host "  -f FORMAT    Output format"
     Write-Host "  -q QUALITY   low, mid, high"
     Write-Host "  -b BROWSER   $($ValidBrowsers -join ', ')"
+    Write-Host "  -c FILE      Cookies file (default: cookies.txt next to the scripts, if present)"
     Write-Host ""
     Write-Host "Defaults come from the folder's saved settings."
 }
@@ -46,7 +48,7 @@ $Format = $Format.ToLower(); $Quality = $Quality.ToLower(); $Browser = $Browser.
 if ($null -eq $SleepInterval -or $SleepInterval -lt 0) { Write-Red "ERROR: Invalid delay"; exit 1 }
 if (@('low', 'mid', 'high') -notcontains $Quality) { Write-Red "ERROR: Invalid quality '$Quality'"; exit 1 }
 if (($AudioFormats + $VideoFormats) -notcontains $Format) { Write-Red "ERROR: Unsupported format '$Format'"; exit 1 }
-if ($ValidBrowsers -notcontains $Browser) { Write-Red "ERROR: Unsupported browser '$Browser'"; exit 1 }
+if ($ValidBrowsers -notcontains $Browser) { Write-Yellow "[!] Browser '$Browser' not supported on Windows, using auto"; $Browser = 'auto' }
 
 $DownloadedLog        = Join-Path $TakDataPath 'downloaded_ids.txt'
 $FailedLog            = Join-Path $TakDataPath 'failed_ids.txt'
@@ -82,7 +84,7 @@ $FfmpegExe = Install-Ffmpeg -ScriptDir $ScriptDir
 Install-Deno -ScriptDir $ScriptDir
 $env:PATH = "$ScriptDir;$env:PATH"
 $FormatArgs = Get-FormatArgs -Format $Format -Quality $Quality
-Initialize-Cookies -Browser $Browser
+Initialize-Cookies -Browser $Browser -CookieFile $c
 
 if (-not (Test-Internet)) { Wait-ForInternet -MaxWait 0 }
 
@@ -114,9 +116,7 @@ foreach ($video_id in $RetryList) {
         $StillFailed++
     } elseif ($res.Kind -eq 'ratelimit') {
         Write-Red "  [X] $($res.Message)"
-        Write-Yellow "  [!] Rate limited, waiting 120s"
-        $StillFailed++
-        Start-Sleep -Seconds 120
+        Stop-RateLimited
     } elseif ($res.Kind -ne 'unavailable') {
         Write-Red "  [X] $($res.Message)"
         $StillFailed++

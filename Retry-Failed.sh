@@ -16,19 +16,21 @@ show_help() {
     echo "  -f FORMAT    Output format"
     echo "  -q QUALITY   low, mid, high"
     echo "  -b BROWSER   $VALID_BROWSERS"
+    echo "  -c FILE      Cookies file (default: cookies.txt next to the scripts, if present)"
     echo ""
     echo "Defaults come from the folder's saved settings."
 }
 
-ARG_O=""; ARG_T=""; ARG_F=""; ARG_Q=""; ARG_B=""
+ARG_O=""; ARG_T=""; ARG_F=""; ARG_Q=""; ARG_B=""; ARG_C=""
 HAS_T=0; HAS_F=0; HAS_Q=0; HAS_B=0
-while getopts "o:t:f:q:b:h" opt; do
+while getopts "o:t:f:q:b:c:h" opt; do
     case $opt in
         o) ARG_O="$OPTARG" ;;
         t) ARG_T="$OPTARG"; HAS_T=1 ;;
         f) ARG_F="$OPTARG"; HAS_F=1 ;;
         q) ARG_Q="$OPTARG"; HAS_Q=1 ;;
         b) ARG_B="$OPTARG"; HAS_B=1 ;;
+        c) ARG_C="$OPTARG" ;;
         h) show_help; exit 0 ;;
         *) show_help; exit 1 ;;
     esac
@@ -92,7 +94,7 @@ trap 'echo ""; warn "Stopped"; rm -f "$RETRY_LIST"; exit 130' INT TERM
 install_ytdlp
 install_deno
 set_format_args "$FORMAT" "$QUALITY"
-init_cookies "$BROWSER"
+init_cookies "$BROWSER" "$ARG_C"
 mkdir -p "$STAGING_ROOT"
 check_internet || wait_for_internet 0
 
@@ -120,9 +122,8 @@ while IFS= read -r video_id <&3; do
         fi
     elif [ "$DL_KIND" = ratelimit ]; then
         err "  [X] $DL_MSG"
-        warn "  [!] Rate limited, waiting 120s"
-        STILL_FAILED=$((STILL_FAILED + 1))
-        sleep 120
+        rm -f "$RETRY_LIST"
+        stop_rate_limited
     elif [ "$DL_KIND" != unavailable ]; then
         err "  [X] $DL_MSG"
         STILL_FAILED=$((STILL_FAILED + 1))
