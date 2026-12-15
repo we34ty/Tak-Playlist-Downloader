@@ -22,6 +22,11 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 from pathlib import Path
 from datetime import datetime, time, timedelta
 import time as time_module
+import shutil
+import hashlib
+import tempfile
+import zipfile
+import tarfile
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -59,6 +64,75 @@ TOOL_RE = re.compile(r"^\[DOWNLOAD\]\s+(.+?):\s+(?:(\d+)%|([\d.]+) MB)")
 STAGE_RE = re.compile(r"^(?:\[SETUP\]\s*)?(Fetching playlist|Checking for yt-dlp updates|Extracting ffmpeg|Installing missing packages)")
 ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 
+APP_VERSION = "1.1.0"   # stamped from the git tag by CI, see build.yml below
+GITHUB_REPO = "we34ty/Tak-Playlist-Downloader"
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+UPDATE_CHECK_INTERVAL = timedelta(hours=24)
+
+
+def parse_version(tag):
+    """'v1.2.0', '1.2', '1.2.0-beta' -> (1, 2, 0). Unparseable -> (0, 0, 0)."""
+    nums = [int(n) for n in re.findall(r"\d+", str(tag).split("-")[0])[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+# Must match the file names the release job in build.yml uploads
+UPDATE_ASSETS = {"Windows": "Tak-Playlist-Downloader-Windows.zip",
+                 "Linux": "Tak-Playlist-Downloader-Linux.tar.gz"}
+UPDATE_SCRIPTS = ["Download-Playlist", "Retry-Failed", "Check-Archive", "Tak-Common"]
+
+
+def fetch_latest_release(timeout=10):
+    """Latest published (non-draft, non-prerelease) GitHub release."""
+    req = urllib.request.Request(RELEASES_API, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"TakPlaylistDownloader/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return {"version": (data.get("tag_name") or "").lstrip("vV"),
+            "url": data.get("html_url") or RELEASES_PAGE,
+            "notes": (data.get("body") or "").strip(),
+            "assets": {a.get("name"): {"url": a.get("browser_download_url"),
+                                       "size": a.get("size") or 0,
+                                       "digest": a.get("digest") or ""}   # "sha256:..." on GitHub
+                       for a in data.get("assets") or []}}
+
+
+def download_file(url, dest, progress=None, timeout=30):
+    """Stream url to dest. Returns (bytes written, sha256 hex)."""
+    req = urllib.request.Request(url, headers={"User-Agent": f"TakPlaylistDownloader/{APP_VERSION}"})
+    sha, done = hashlib.sha256(), 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
+        total = int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            sha.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    return done, sha.hexdigest()
+
+
+def read_update_members(archive_path, wanted):
+    """{name: bytes} for the wanted files at the archive root. Nothing is extracted to disk,
+    so a malformed archive can't write outside the program folder."""
+    found = {}
+    if archive_path.endswith(".zip"):
+        with zipfile.ZipFile(archive_path) as z:
+            for info in z.infolist():
+                name = re.sub(r"^(\./)+", "", info.filename.replace("\\", "/"))
+                if name in wanted and not info.is_dir():
+                    found[name] = z.read(info)
+    else:
+        with tarfile.open(archive_path, "r:gz") as t:
+            for m in t.getmembers():
+                name = re.sub(r"^(\./)+", "", m.name)   # build.yml tars with "-C dist .", so names are "./X"
+                if name in wanted and m.isfile():
+                    found[name] = t.extractfile(m).read()
+    return found
 
 def strip_ansi_codes(text):
     return ANSI_RE.sub("", text)
@@ -262,6 +336,14 @@ class YouTubeDownloaderGUI:
         self.current_browse_dir = str(Path.cwd())
         self.tak_data_dir = ".TakData"
 
+        self.check_updates_var = tk.BooleanVar(value=True)
+        self.skipped_version = ""
+        self.dismissed_version = ""
+        self.latest_release = None
+        self.update_available = False
+        self.last_update_check = None
+        self.updating = False
+
         self.setup_ui()
         self.setup_styles()
         self.load_settings()
@@ -273,6 +355,10 @@ class YouTubeDownloaderGUI:
         if self.tray_enabled:
             self.root.after(100, self.setup_tray)
         self.check_and_start_scheduler()
+        self.root.after(5000, lambda: self.auto_check_for_updates(first=True))
+        if getattr(sys, "frozen", False):
+            # Delay so the previous instance has fully exited and released its .exe
+            self.root.after(10000, self._cleanup_old_update)
         atexit.register(self.cleanup)
         if start_minimized:
             self.root.after(300, self.minimize_to_tray)
@@ -357,6 +443,8 @@ class YouTubeDownloaderGUI:
         s.configure("TLabelframe", background=c["bg"], bordercolor=c["border"])
         s.configure("TLabelframe.Label", background=c["bg"], foreground=c["fg"])
         s.configure("TButton", background=c["button_bg"], foreground=c["fg"], padding=(10, 4))
+        s.configure("Update.TFrame", background=c["select_bg"])
+        s.configure("Update.TLabel", background=c["select_bg"], foreground=c["select_fg"])
         s.map("TButton", background=[("disabled", c["disabled_bg"]), ("pressed", c["select_bg"]), ("active", c["hover_bg"])],
               foreground=[("disabled", c["disabled_fg"]), ("pressed", c["select_fg"])])
         for w in ("TEntry", "TCombobox", "TSpinbox"):
@@ -494,6 +582,7 @@ class YouTubeDownloaderGUI:
             self.tray_icon = pystray.Icon(
                 "tak_downloader", image, "Tak Playlist Downloader",
                 menu=pystray.Menu(
+                    pystray.MenuItem("Update available - Install", lambda: (self.ui(self.restore_from_tray), self.ui(self.install_update)), visible=lambda item: self.update_available),
                     pystray.MenuItem("Show", lambda: self.ui(self.restore_from_tray), default=True),
                     pystray.MenuItem("Quit", lambda: self.ui(self.quit_application)),
                 ))
@@ -573,6 +662,15 @@ class YouTubeDownloaderGUI:
         main.pack(fill=tk.BOTH, expand=True)
         self.notebook = ttk.Notebook(main)
         self.notebook.pack(fill=tk.BOTH, expand=True)
+        self.update_banner = ttk.Frame(main, style="Update.TFrame", padding=(10, 6))
+        self.update_banner_label = ttk. Label(self.update_banner, style="Update.TLabel")
+        self.update_banner_label.pack(side=tk.LEFT)
+        self.update_buttons = []
+        for text, cmd in (("Dismiss", self.hide_update_banner), ("Skip this version", self.skip_update),
+                          ("What's new", self.show_release_notes), ("Update now", self.install_update)):
+            b = ttk.Button(self.update_banner, text=text, command=cmd)
+            b.pack(side=tk.RIGHT, padx=(5, 0))
+            self.update_buttons.append(b)
         self.download_tab = ttk.Frame(self.notebook)
         self.retry_tab = ttk.Frame(self.notebook)
         self.wayback_tab = ttk.Frame(self.notebook)
@@ -850,10 +948,20 @@ class YouTubeDownloaderGUI:
         for line in (f"Settings: {self.settings_file}", f"Tasks: {self.tasks_file}"):
             ttk.Label(info, text=line, wraplength=700, justify=tk.LEFT).pack(anchor=tk.W, pady=1)
 
+        up = ttk.LabelFrame(f, text="Updates", padding=10)
+        up.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        ttk.Checkbutton(up, text="Check for updates automatically", variable=self.check_updates_var,
+                        command=self.schedule_save_settings).pack(anchor=tk.W)
+        ur = ttk.Frame(up)
+        ur.pack(anchor=tk.W, fill=tk.X, pady=(6, 0))
+        ttk.Button(ur, text="Check Now", command=lambda: self.check_for_updates(manual=True)).pack(side=tk.LEFT)
+        self.update_status_label = ttk.Label(ur, text=f"Current version: {APP_VERSION}", style="Muted.TLabel")
+        self.update_status_label.pack(side=tk.LEFT, padx=10)
+
         about = ttk.LabelFrame(f, text="About", padding=10)
-        about.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
+        about.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=5, padx=5)
         ttk.Label(about, justify=tk.LEFT, text=(
-            "Tak Playlist Downloader\n"
+            f"Tak Playlist Downloader {APP_VERSION}\n"
             "github.com/we34ty/Tak-Playlist-Downloader")).pack(anchor=tk.W)
 
     # ---------- running scripts ----------
@@ -1057,6 +1165,8 @@ class YouTubeDownloaderGUI:
             "browser": self.browser_var.get(),
             "cookie_file": self.cookie_file_var.get().strip(),
             "last_saved": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "check_updates": self.check_updates_var.get(),
+            "skipped_version": self.skipped_version,
         }
         try:
             tmp = self.settings_file.with_suffix(".tmp")
@@ -1101,6 +1211,8 @@ class YouTubeDownloaderGUI:
         self.apply_scripts_dir(show_error=False)
         self.current_browse_dir = s.get("current_browse_dir", str(Path.cwd()))
         self.dark_mode.set(bool(s.get("dark_mode", False)))
+        self.check_updates_var.set(bool(s.get("check_updates", True)))
+        self.skipped_version = s.get("skipped_version", "")
         if "tray" in s:
             self.tray_var.set(bool(s["tray"]) and PYSTRAY_AVAILABLE)
         self.setup_styles()
@@ -1834,6 +1946,275 @@ class YouTubeDownloaderGUI:
         dialog.bind("<Escape>", lambda e: dialog.destroy())
         dialog.wait_visibility()
         dialog.grab_set()
+
+
+    # ---------- updates ----------
+    def auto_check_for_updates(self, first=False):
+        if self.check_updates_var.get():
+            due = first or self.last_update_check is None or \
+                datetime.now() - self.last_update_check >= UPDATE_CHECK_INTERVAL
+            if due:
+                self.check_for_updates(manual=False)
+        # The app can live in the tray for weeks; look again hourly, but only call GitHub once a day
+        self.root.after(3600 * 1000, self.auto_check_for_updates)
+
+    def check_for_updates(self, manual=False):
+        if manual:
+            self.update_status_label.config(text="Checking...", style="Muted.TLabel")
+        threading.Thread(target=self._update_worker, args=(manual,), daemon=True).start()
+
+    def _update_worker(self, manual):
+        try:
+            info, error = fetch_latest_release(), None
+        except Exception as e:
+            info, error = None, str(e)
+        self.ui(self._on_update_result, info, error, manual)
+
+    def _on_update_result(self, info, error, manual):
+        if self.updating:
+            return
+        if error or not info or not info["version"]:
+            msg = error or "no published release found"
+            self.update_status_label.config(text=f"Update check failed: {msg}", style="Bad.TLabel")
+            if manual:
+                messagebox.showwarning("Check for updates", f"Could not check for updates:\n{msg}")
+            return
+        self.last_update_check = datetime.now()
+        self.latest_release = info
+        self.update_available = parse_version(info["version"]) > parse_version(APP_VERSION)
+        self._refresh_tray_menu()
+        if not self.update_available:
+            self.update_status_label.config(text=f"Up to date ({APP_VERSION})", style="Ok.TLabel")
+            self.hide_update_banner()
+            if manual:
+                messagebox.showinfo("Check for updates", f"You have the latest version ({APP_VERSION}).")
+            return
+        self.update_status_label.config(text=f"Version {info['version']} is available", style="Ok.TLabel")
+        quiet = info["version"] in (self.skipped_version, self.dismissed_version)
+        if manual or not quiet:
+            self.show_update_banner(info)
+            self.notify_tray("Update available",
+                             f"Tak Playlist Downloader {info['version']} is available (you have {APP_VERSION}).")
+
+    def show_update_banner(self, info):
+        self.update_banner_label.config(
+            text=f"Tak Playlist Downloader {info['version']} is available - you have {APP_VERSION}.")
+        if not self.update_banner.winfo_manager():
+            self.update_banner.pack(fill=tk.X, pady=(0, 5), before=self.notebook)
+
+    def hide_update_banner(self):
+        if self.latest_release:
+            self.dismissed_version = self.latest_release["version"]  # don't re-show this session
+        self.update_banner.pack_forget()
+
+    def skip_update(self):
+        if self.latest_release:
+            self.skipped_version = self.latest_release["version"]
+        self.hide_update_banner()
+        self.save_settings()
+
+    def open_release_page(self):
+        webbrowser.open(self.latest_release["url"] if self.latest_release else RELEASES_PAGE)
+
+    def show_release_notes(self):
+        info = self.latest_release
+        if not info:
+            return
+        notes = info["notes"] or "No release notes."
+        if len(notes) > 1500:
+            notes = notes[:1500] + "\n..."
+        if messagebox.askyesno(f"What's new in {info['version']}", f"{notes}\n\nInstall it now?"):
+            self.install_update()
+
+    def notify_tray(self, title, message):
+        """System notification, only while hidden in the tray (the bar covers the visible window)."""
+        if not (self.minimized_to_tray and self.tray_icon is not None and self.tray_running):
+            return
+        try:
+            self.tray_icon.notify(message, title)
+        except Exception:
+            pass  # not supported by every pystray backend (some Linux desktops)
+
+    def _refresh_tray_menu(self):
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.update_menu()
+            except Exception:
+                pass
+
+    def _update_asset(self):
+        """(asset_name, asset, None), or (None, None, reason) when this copy can't update itself."""
+        if not getattr(sys, "frozen", False):
+            return None, None, "you're running from source - use git pull or download the new source"
+        name = UPDATE_ASSETS.get(platform.system())
+        if not name:
+            return None, None, f"there is no {platform.system()} build"
+        asset = (self.latest_release or {}).get("assets", {}).get(name)
+        if not asset or not asset.get("url"):
+            return None, None, f"{name} isn't attached to this release"
+        return name, asset, None
+
+    def _update_file_map(self):
+        """Name inside the release archive -> file name in the program folder."""
+        exe = "Tak-Playlist-Downloader.exe" if IS_WINDOWS else "Tak-Playlist-Downloader"
+        m = {exe: os.path.basename(sys.executable)}   # respects a renamed .exe
+        for s in UPDATE_SCRIPTS:
+            m[s + self.script_ext] = s + self.script_ext
+        return m
+
+    def _is_busy(self):
+        return (any(p.poll() is None for p in self.processes.values())
+                or any(t.running for t in self.tasks.values())
+                or self.wayback_running)
+
+    def _set_update_buttons(self, enabled):
+        for b in getattr(self, "update_buttons", []):
+            b.state(["!disabled"] if enabled else ["disabled"])
+
+    def _set_banner_text(self, text):
+        self.update_banner_label.config(text=text)
+
+    def install_update(self):
+        info = self.latest_release
+        if not info or self.updating:
+            return
+        asset_name, asset, problem = self._update_asset()
+        if problem:
+            if messagebox.askyesno("Update", f"Can't update automatically: {problem}.\n\n"
+                                             "Open the download page instead?"):
+                self.open_release_page()
+            return
+        if self._is_busy():
+            messagebox.showinfo("Update", "Wait for running downloads, retries, archive checks and "
+                                          "scheduled tasks to finish, then try again.")
+            return
+        if not messagebox.askyesno("Update", f"Download and install version {info['version']}?\n\n"
+                                             "The program will restart. Settings, scheduled tasks and "
+                                             "downloaded files are kept."):
+            return
+        self.updating = True
+        self._set_update_buttons(False)
+        self.show_update_banner(info)
+        self._set_banner_text(f"Downloading {info['version']}...")
+        threading.Thread(target=self._install_worker, args=(info, asset_name, asset), daemon=True).start()
+
+    def _install_worker(self, info, asset_name, asset):
+        tmp_dir = tempfile.mkdtemp(prefix="tak-update-")
+        try:
+            archive = os.path.join(tmp_dir, asset_name)
+            last = [-1]
+
+            def progress(done, total):
+                total = total or asset.get("size") or 0
+                pct = int(done * 100 / total) if total else 0
+                if pct != last[0]:
+                    last[0] = pct
+                    self.ui(self._set_banner_text,
+                            f"Downloading {info['version']}... {pct}% ({done / 1048576:.1f} MB)")
+
+            size, sha = download_file(asset["url"], archive, progress)
+            if asset.get("size") and size != asset["size"]:
+                raise RuntimeError(f"download incomplete ({size} of {asset['size']} bytes)")
+            digest = asset.get("digest", "")
+            if digest.startswith("sha256:") and digest[7:].lower() != sha:
+                raise RuntimeError("checksum mismatch - the download is corrupted")
+            mapping = self._update_file_map()
+            found = read_update_members(archive, set(mapping))
+            missing = [n for n in mapping if n not in found]
+            if missing:
+                raise RuntimeError("the release archive is missing " + ", ".join(missing))
+            self.ui(self._finish_install, info, found)
+        except Exception as e:
+            self.ui(self._install_failed, str(e))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _finish_install(self, info, found):
+        if self._is_busy():   # a scheduled task may have started while downloading
+            self._install_failed("a download started in the meantime - try again when it finishes")
+            return
+        self._set_banner_text(f"Installing {info['version']}...")
+        try:
+            self._replace_files(found)
+        except Exception as e:
+            self._install_failed(f"could not replace the program files: {e}")
+            return
+        # If a build ever ships with a stale APP_VERSION, don't nag about the version just installed
+        self.skipped_version = info["version"]
+        minimized = self.minimized_to_tray
+        self.quit_application()   # saves settings and tasks before the new copy reads them
+        try:
+            self._relaunch(minimized)
+        except Exception as e:
+            print(f"Update installed, but restart failed: {e}")
+
+    def _replace_files(self, found):
+        mapping = self._update_file_map()
+        written, moved = [], []   # moved: (target, backup)
+        try:
+            # Write every new file first, so a full disk or missing permission changes nothing
+            for src, name in mapping.items():
+                new = self.script_dir / (name + ".new")
+                new.write_bytes(found[src])
+                if not IS_WINDOWS:
+                    os.chmod(new, 0o755)
+                written.append(new)
+            for src, name in mapping.items():
+                target = self.script_dir / name
+                backup = self.script_dir / (name + ".old")
+                if target.exists():
+                    if backup.exists():
+                        backup.unlink()
+                    os.replace(target, backup)   # Windows allows renaming the running .exe
+                    moved.append((target, backup))
+                os.replace(self.script_dir / (name + ".new"), target)
+        except Exception:
+            for target, backup in reversed(moved):
+                try:
+                    os.replace(backup, target)
+                except OSError:
+                    pass
+            for new in written:
+                try:
+                    new.unlink()
+                except OSError:
+                    pass
+            raise
+
+    def _relaunch(self, minimized):
+        exe = str(self.script_dir / os.path.basename(sys.executable))
+        args = [exe] + (["--minimized"] if minimized else [])
+        # Start a fresh PyInstaller instance instead of reusing this one's unpacked files
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        if "LD_LIBRARY_PATH_ORIG" in env:
+            env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+        kw = dict(cwd=str(self.script_dir), env=env, close_fds=True,
+                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if IS_WINDOWS:
+            kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kw["start_new_session"] = True
+        subprocess.Popen(args, **kw)
+
+    def _install_failed(self, msg):
+        self.updating = False
+        self._set_update_buttons(True)
+        if self.latest_release:
+            self.show_update_banner(self.latest_release)   # restores the normal bar text
+        if messagebox.askyesno("Update failed", f"The update could not be installed:\n{msg}\n\n"
+                                                "Your current version was left as it was. "
+                                                "Open the download page instead?"):
+            self.open_release_page()
+
+    def _cleanup_old_update(self):
+        for name in self._update_file_map().values():
+            for suffix in (".old", ".new"):
+                try:
+                    (self.script_dir / (name + suffix)).unlink()
+                except OSError:
+                    pass   # still locked; tried again on next start
+
 
 
 def main():

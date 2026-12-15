@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '[0-9]*']
   workflow_dispatch:
 
 jobs:
@@ -23,6 +23,12 @@ jobs:
         with:
           name: Tak-Playlist-Downloader-Windows
           path: dist/
+      - name: Stamp version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sed -i -E "s/^APP_VERSION = \".*\"/APP_VERSION = \"$v\"/" Tak-Playlist-Downloader.py
 
   linux:
     # Built on an older Ubuntu so the binary also runs on older distros (glibc compatibility)
@@ -57,3 +63,9 @@ jobs:
           files: |
             Tak-Playlist-Downloader-Windows.zip
             Tak-Playlist-Downloader-Linux.tar.gz
+      - name: Stamp version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sed -i -E "s/^APP_VERSION = \".*\"/APP_VERSION = \"$v\"/" Tak-Playlist-Downloader.py
