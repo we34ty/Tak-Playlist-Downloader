@@ -1,5 +1,4 @@
 name: Build
-
 on:
   push:
     tags: ['v*', '[0-9]*']
@@ -53,9 +52,77 @@ jobs:
           name: Tak-Playlist-Downloader-Linux
           path: Tak-Playlist-Downloader-Linux.tar.gz
 
+  android:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: android
+    env:
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stamp version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sed -i -E "s/^APP_VERSION = \".*\"/APP_VERSION = \"$v\"/" main.py
+          sed -i -E "s/^version = .*/version = $v/" buildozer.spec
+          grep -q "^APP_VERSION = \"$v\"" main.py || { echo "APP_VERSION line not found"; exit 1; }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf automake libtool pkg-config cmake \
+            zlib1g-dev libncurses5-dev libffi-dev libssl-dev nasm yasm file
+          python -m pip install --upgrade pip buildozer cython setuptools
+      - name: Bundle QuickJS (JavaScript runtime for yt-dlp)
+        run: |
+          mkdir -p bin/arm64-v8a
+          curl -fsSL -o bin/arm64-v8a/libqjs.so \
+            https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-linux-aarch64
+          chmod +x bin/arm64-v8a/libqjs.so
+          file bin/arm64-v8a/libqjs.so
+          file bin/arm64-v8a/libqjs.so | grep -q 'statically linked' \
+            || echo "::warning::qjs is not statically linked; it may not run on Android"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            android/.buildozer
+          key: buildozer-${{ hashFiles('android/buildozer.spec') }}
+      - name: Build APK (release, signed)
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          P4A_RELEASE_KEYSTORE: ${{ github.workspace }}/tak.keystore
+          P4A_RELEASE_KEYSTORE_PASSWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          P4A_RELEASE_KEYALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          P4A_RELEASE_KEYALIAS_PASSWD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > "$P4A_RELEASE_KEYSTORE"
+          sed -i -E "s/^#? *android.release_artifact = .*//" buildozer.spec
+          echo "android.release_artifact = apk" >> buildozer.spec
+          yes | buildozer -v android release
+          cp bin/*-release*.apk ../Tak-Playlist-Downloader-Android.apk
+      - name: Build APK (debug, no keystore secret)
+        if: env.HAS_KEYSTORE != 'true'
+        run: |
+          echo "::warning::ANDROID_KEYSTORE_B64 not set, building a debug APK (updates must uninstall first)"
+          yes | buildozer -v android debug
+          cp bin/*-debug.apk ../Tak-Playlist-Downloader-Android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tak-Playlist-Downloader-Android
+          path: Tak-Playlist-Downloader-Android.apk
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [windows, linux]
+    needs: [windows, linux, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -65,8 +132,10 @@ jobs:
         run: |
           (cd Tak-Playlist-Downloader-Windows && zip -r ../Tak-Playlist-Downloader-Windows.zip .)
           mv Tak-Playlist-Downloader-Linux/Tak-Playlist-Downloader-Linux.tar.gz .
+          mv Tak-Playlist-Downloader-Android/Tak-Playlist-Downloader-Android.apk .
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             Tak-Playlist-Downloader-Windows.zip
             Tak-Playlist-Downloader-Linux.tar.gz
+            Tak-Playlist-Downloader-Android.apk
